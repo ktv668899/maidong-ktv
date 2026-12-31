@@ -5698,10 +5698,20 @@ class MainActivity : AppCompatActivity() {
     private fun showSourceManagerDialog() {
         if (isFinishing || isDestroyed) return
         val musicno = currentSong?.let { extractTid(it) }?.takeIf { it.isNotBlank() } ?: "7678785"
+        // 不用 AlertDialog 自带的标题栏/按钮栏：它们会占掉固定高度，源池为空时内容区被挤成 0 高
+        // （打开就是空白）。改为自绘：标题 + 可滚动列表 + 固定底部按钮栏，按钮永远可见。
+        val titleView = TextView(this).apply {
+            text = "歌曲源"
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(14), dp(16), dp(2))
+        }
         val header = TextView(this).apply {
             textSize = 12f
             setTextColor(Color.rgb(185, 185, 205))
-            setPadding(dp(12), dp(10), dp(12), dp(6))
+            setPadding(dp(16), dp(4), dp(16), dp(8))
+            setLineSpacing(0f, 1.1f)
         }
         val listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5713,8 +5723,20 @@ class MainActivity : AppCompatActivity() {
             addView(listBox, LinearLayout.LayoutParams(-1, -2))
         }
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.rgb(24, 17, 45))
             addView(inner)
+            isVerticalScrollBarEnabled = true
+        }
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_dialog_panel)
+            addView(titleView, LinearLayout.LayoutParams(-1, -2))
+            addView(scroll, LinearLayout.LayoutParams(-1, 0))
+            addView(actions, LinearLayout.LayoutParams(-1, -2))
         }
         var dialogRef: AlertDialog? = null
 
@@ -5723,29 +5745,61 @@ class MainActivity : AppCompatActivity() {
             textSize = 13f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setPadding(dp(8), dp(7), dp(8), dp(7))
             setBackgroundResource(R.drawable.bg_btn_glass)
             isClickable = true
             setOnClickListener { onClick() }
             TvFocusStyler.installAction(this)
         }
 
+        /** 按内容实测高度收敛弹窗：标题+按钮栏固定，中间列表区超出时内部滚动。 */
+        fun resizeDialog() {
+            val metrics = resources.displayMetrics
+            val width = min(dp(640), (metrics.widthPixels * 0.9f).toInt())
+            val availHeight = (metrics.heightPixels * 0.9f).toInt()
+            titleView.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            actions.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            inner.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            val chrome = titleView.measuredHeight + actions.measuredHeight + dp(8)
+            val maxScroll = (availHeight - chrome).coerceAtLeast(dp(100))
+            val scrollHeight = inner.measuredHeight.coerceAtMost(maxScroll)
+            scroll.layoutParams = scroll.layoutParams.apply { height = scrollHeight }
+            dialogRef?.window?.apply {
+                setGravity(Gravity.CENTER)
+                setLayout(width, chrome + scrollHeight)
+            }
+        }
+
         fun refresh() {
             listBox.removeAllViews()
             val hosts = SongSourceConfig.hosts()
-            header.text = (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +
-                "（${hosts.size} 个），检测歌曲编号 $musicno；真歌地址须为 <编号>.ts，公告/demo 地址会被自动拒绝并换源。" +
-                if (hosts.isEmpty()) "\n源池为空：点「添加源」手动输入，或点「恢复默认」。" else ""
+            header.text = if (hosts.isEmpty()) {
+                (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +
+                    "（0 个）\n源池为空：点下方「添加源」手动输入，或点「恢复默认」。"
+            } else {
+                (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +
+                    "（${hosts.size} 个），检测歌曲编号 $musicno；真歌地址须为 <编号>.ts，公告/demo 地址会被自动拒绝并换源。"
+            }
             hosts.forEachIndexed { index, host ->
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(8), dp(6), dp(8), dp(2))
+                    setPadding(dp(10), dp(6), dp(10), dp(2))
                 }
                 val name = TextView(this).apply {
                     text = "${index + 1}. $host"
                     textSize = 14f
                     setTextColor(Color.WHITE)
+                    setLineSpacing(0f, 1.05f)
                     // 不设 setTextIsSelectable：可选文本会吞掉竖向拖动手势，导致弹窗滑不动。
                 }
                 row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
@@ -5758,7 +5812,7 @@ class MainActivity : AppCompatActivity() {
                         main.post {
                             if (dialogRef?.isShowing == true) {
                                 name.text = "${index + 1}. $host\n    $r"
-                                dialogRef?.let { fitDialogToScreen(it, scroll, inner, preferredWidthDp = 640, widthRatio = 0.9f) }
+                                resizeDialog()
                             }
                         }
                     }
@@ -5774,14 +5828,18 @@ class MainActivity : AppCompatActivity() {
                 }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
                 listBox.addView(row, LinearLayout.LayoutParams(-1, -2))
             }
-            val actions = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(10), dp(8), dp(4))
-            }
-            actions.addView(smallButton("添加源") { promptAddSource { refresh() } }, LinearLayout.LayoutParams(-2, -2))
-            actions.addView(smallButton("全部检测") {
+            resizeDialog()
+        }
+
+        // 底部固定按钮栏（不随列表滚动）
+        actions.addView(smallButton("添加源") { promptAddSource { refresh() } }, LinearLayout.LayoutParams(0, -2, 1f))
+        actions.addView(smallButton("全部检测") {
+            val hosts = SongSourceConfig.hosts()
+            if (hosts.isEmpty()) {
+                toast("源池为空，请先添加源或恢复默认")
+            } else {
                 header.text = "正在依次检测 ${hosts.size} 个源（编号 $musicno）…"
+                resizeDialog()
                 io.execute {
                     val report = runCatching { SongUrlResolver.probe(musicno) }
                         .getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
@@ -5789,36 +5847,27 @@ class MainActivity : AppCompatActivity() {
                     main.post {
                         if (dialogRef?.isShowing == true) {
                             header.text = "检测结果（编号 $musicno）：\n$report"
-                            dialogRef?.let { fitDialogToScreen(it, scroll, inner, preferredWidthDp = 640, widthRatio = 0.9f) }
+                            resizeDialog()
                         }
                     }
                 }
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
-            actions.addView(smallButton("恢复默认") {
-                SongSourceConfig.reset()
-                applySourceChange()
-                refresh()
-                toast("已恢复内置默认源池")
-            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
-            listBox.addView(actions, LinearLayout.LayoutParams(-1, -2))
-            // 行数/行高变化后重新适配弹窗高度，保证内容超出时内部可滚动、不裁切。
-            dialogRef?.takeIf { it.isShowing }?.let {
-                fitDialogToScreen(it, scroll, inner, preferredWidthDp = 640, widthRatio = 0.9f)
             }
-        }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+        actions.addView(smallButton("恢复默认") {
+            SongSourceConfig.reset()
+            applySourceChange()
+            DiagLog.add("SRC", "恢复默认源池 ${SongSourceConfig.hosts().size} 个")
+            refresh()
+            toast("已恢复内置默认源池")
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+        actions.addView(smallButton("关闭") { dialogRef?.dismiss() }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
 
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("歌曲源")
-            .setView(scroll)
-            .setNegativeButton("关闭", null)
-            .create()
+        val dialog = AlertDialog.Builder(this).setView(root).create()
         dialogRef = dialog
         refresh()
         dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) {
-            // 第二个参数是滚动容器、第三个是内容：必须传内层 LinearLayout，
-            // 若把 ScrollView 自己当内容量高，测到的高度被钳到屏高后滚不动。
-            fitDialogToScreen(dialog, scroll, inner, preferredWidthDp = 640, widthRatio = 0.9f)
-            scroll.isVerticalScrollBarEnabled = true
+            dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+            resizeDialog()
         }
     }
 
