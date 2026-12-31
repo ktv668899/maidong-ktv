@@ -2090,6 +2090,7 @@ class MainActivity : AppCompatActivity() {
      * 串行（prefetchIo 单线程）而非并发，prefetchActive 防止预下载歌曲再次触发预下载。
      */
     private fun schedulePrefetch(completed: Song) {
+        if (!SongSourceConfig.prefetchEnabled()) return
         if (prefetchActive.get() || !KtvNetworkMonitor.online) return
         if (autoDeleteSongs && isBelowReservedStorage()) return
         val queue = orderQueue?.toList().orEmpty()
@@ -5823,6 +5824,26 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(4), dp(16), dp(8))
             setLineSpacing(0f, 1.1f)
         }
+        fun renderPrefetchRow(view: TextView) {
+            view.text = "窗口期预下载（已点队列下 2 首）：" +
+                (if (SongSourceConfig.prefetchEnabled()) "开 · 点击关闭" else "关 · 点击开启")
+        }
+        val prefetchRow = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.rgb(215, 220, 255))
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+            setBackgroundResource(R.drawable.bg_btn_glass)
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            TvFocusStyler.installAction(this)
+            setOnClickListener {
+                val next = !SongSourceConfig.prefetchEnabled()
+                SongSourceConfig.setPrefetchEnabled(next)
+                renderPrefetchRow(this)
+                DiagLog.add("SRC", "窗口期预下载=" + (if (next) "开" else "关"))
+                toast(if (next) "已开启窗口期预下载（已点队列接下来 2 首）" else "已关闭窗口期预下载")
+            }
+        }
         val listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), 0, dp(4), dp(8))
@@ -5830,6 +5851,7 @@ class MainActivity : AppCompatActivity() {
         val inner = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(header, LinearLayout.LayoutParams(-1, -2))
+            addView(prefetchRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(6) })
             addView(listBox, LinearLayout.LayoutParams(-1, -2))
         }
         val scroll = ScrollView(this).apply {
@@ -5880,6 +5902,7 @@ class MainActivity : AppCompatActivity() {
 
         fun refresh() {
             listBox.removeAllViews()
+            renderPrefetchRow(prefetchRow)
             val hosts = SongSourceConfig.hosts()
             header.text = if (hosts.isEmpty()) {
                 (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +

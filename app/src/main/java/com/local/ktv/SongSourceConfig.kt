@@ -17,6 +17,7 @@ import android.content.SharedPreferences
 object SongSourceConfig {
     private const val PREFS = "ktv_sources"
     private const val KEY_HOSTS = "hosts"
+    private const val KEY_PREFETCH = "prefetch_enabled"
 
     /**
      * 默认源池。
@@ -81,6 +82,13 @@ object SongSourceConfig {
         prefs?.edit()?.remove(KEY_HOSTS)?.apply()
         cached = DEFAULT_HOSTS
         version++
+    }
+
+    /** 窗口有效时是否预下载「已点」队列接下来的 2 首（默认关，避免白耗出口 IP 额度）。 */
+    fun prefetchEnabled(): Boolean = prefs?.getBoolean(KEY_PREFETCH, false) == true
+
+    fun setPrefetchEnabled(enabled: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_PREFETCH, enabled)?.apply()
     }
 
     /** 是否处于「用户自定义」状态（用于界面提示）。 */
