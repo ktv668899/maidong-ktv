@@ -5683,6 +5683,67 @@ class MainActivity : AppCompatActivity() {
         if (downloadProgressContainer != null) downloadProgressContainer!!.setVisibility(View.GONE)
     }
 
+    /**
+     * 下载失败诊断弹窗：把最近的点歌取址 / 下载日志直接显示出来（可滚动、可选中），
+     * 方便用户截图反馈；「重新自检」会再对每个歌曲源跑一遍 i.php → do.php。
+     */
+    private fun showDownloadDiagDialog(song: Song?, error: String?) {
+        if (isFinishing || isDestroyed) return
+        val musicno = (song ?: currentSong)?.let { extractTid(it) }.orEmpty()
+        val textView = TextView(this).apply {
+            setTextIsSelectable(true)
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setLineSpacing(0f, 1.12f)
+            typeface = Typeface.MONOSPACE
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(18, 14, 34))
+            addView(textView)
+        }
+        fun render() {
+            val header = StringBuilder()
+            header.append("版本 ").append(BuildConfig.VERSION_NAME)
+                .append(" (").append(BuildConfig.VERSION_CODE).append(")")
+                .append("  Android ").append(Build.VERSION.RELEASE).append('\n')
+            if (!error.isNullOrBlank()) header.append("失败原因: ").append(error).append('\n')
+            if (musicno.isNotBlank()) header.append("歌曲编号: ").append(musicno).append('\n')
+            header.append("──── 日志(最新在下) ────\n")
+            textView.text = header.toString() + DiagLog.dump(90)
+            textView.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        }
+        render()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("下载诊断")
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .setPositiveButton("重新自检", null)
+            .create()
+        dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) {
+            fitDialogToScreen(dialog, scroll, textView, preferredWidthDp = 640, widthRatio = 0.88f)
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
+                val button = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+                if (musicno.isBlank()) return@setOnClickListener
+                button?.isEnabled = false
+                button?.text = "自检中..."
+                DiagLog.add("PROBE", "开始自检 编号=$musicno")
+                io.execute {
+                    val report = runCatching { SongUrlResolver.probe(musicno) }
+                        .getOrElse { "自检异常 ${it.javaClass.simpleName}: ${it.message}" }
+                    DiagLog.add("PROBE", "自检结果 编号=$musicno | $report")
+                    main.post {
+                        if (dialog.isShowing) {
+                            button?.isEnabled = true
+                            button?.text = "重新自检"
+                            render()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun setupPlayerListeners(song: Song?, startPositionMs: Int = 0, generation: Long = playbackGeneration) {
         player!!.setOnPreparedListener(OnPreparedListener { mp: MediaPlayer? ->
             if (generation != playbackGeneration || currentSong?.equals(song) != true) return@OnPreparedListener
@@ -5915,6 +5976,8 @@ class MainActivity : AppCompatActivity() {
                     if (currentTabIndex == 6) loadDownloadedList()
                     if (currentSong?.equals(song) == true) hideDownloadProgress()
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
+                    DiagLog.add("MAIN", "下载失败 标题=${song.title} 原因=$error")
+                    showDownloadDiagDialog(song, error)
                 })
             }
         })
@@ -7454,7 +7517,14 @@ class MainActivity : AppCompatActivity() {
         // 设置底栏按钮事件
         if (btnBottomGuess != null) btnBottomGuess!!.setOnClickListener(View.OnClickListener { v: View? -> showGuessPage() })
         if (btnBottomMobileOrder != null) btnBottomMobileOrder!!.setOnClickListener(View.OnClickListener { showMobileRemoteDialog() })
-        if (btnBottomSettings != null) btnBottomSettings!!.setOnClickListener(View.OnClickListener { v: View? -> showSettingsPage() })
+        if (btnBottomSettings != null) {
+            btnBottomSettings!!.setOnClickListener(View.OnClickListener { v: View? -> showSettingsPage() })
+            // 长按「设置」随时打开下载诊断日志（截图反馈用）
+            btnBottomSettings!!.setOnLongClickListener {
+                showDownloadDiagDialog(null, "手动打开诊断")
+                true
+            }
+        }
         if (btnBottomExit != null) btnBottomExit!!.setOnClickListener(View.OnClickListener { v: View? -> showExitDialog() })
 
         // 设置首页4个分类卡片点击事件

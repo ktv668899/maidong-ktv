@@ -108,6 +108,7 @@ object SongUrlResolver {
         val mac = runCatching { DeviceMac.effective() }.getOrDefault(sn)
         val startedAt = System.currentTimeMillis()
         val hosts = synchronized(hostOrder) { hostOrder.toList() }
+        MiliLog.info("NATIVE-SONG 开始 编号=$musicno 源数=${hosts.size}")
         var lastDetail = "no-source"
 
         for ((index, host) in hosts.withIndex()) {
@@ -146,6 +147,37 @@ object SongUrlResolver {
         val elapsed = System.currentTimeMillis() - startedAt
         MiliLog.error("NATIVE-SONG 全部源失败 编号=$musicno 详情=$lastDetail 用时=${elapsed}ms")
         return null
+    }
+
+    /**
+     * 取址自检：对 [DEFAULT_HOSTS] 里的每个源依次跑一遍 i.php → do.php，
+     * 返回逐源结果（耗时/失败原因）。下载失败弹窗里的「重新自检」按钮调用，
+     * 用于判断是源站不可用还是本机网络被风控。
+     */
+    fun probe(musicno: String, resolution: String = "720"): String {
+        val channel = fetch ?: return "原生取址通道未安装"
+        val mac = runCatching { DeviceMac.effective() }.getOrDefault(sn)
+        val sb = StringBuilder()
+        for (host in DEFAULT_HOSTS) {
+            val started = System.currentTimeMillis()
+            val line = runCatching {
+                val token = fetchToken(channel, host, mac)
+                if (token.isNullOrEmpty()) {
+                    "i.php 失败 (${System.currentTimeMillis() - started}ms)"
+                } else {
+                    val t1 = System.currentTimeMillis()
+                    val url = fetchSongUrl(channel, host, mac, musicno, token, resolution, false)
+                    if (url.isNullOrEmpty()) {
+                        "i.php OK / do.php 失败 (${System.currentTimeMillis() - t1}ms)"
+                    } else {
+                        "成功 urlHost=${runCatching { java.net.URI(url).host }.getOrNull()} " +
+                            "(${System.currentTimeMillis() - t1}ms) $url"
+                    }
+                }
+            }.getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
+            sb.append(host).append(" -> ").append(line).append('\n')
+        }
+        return sb.toString().trimEnd()
     }
 
     // ─── 协议实现 ───────────────────────────────────────

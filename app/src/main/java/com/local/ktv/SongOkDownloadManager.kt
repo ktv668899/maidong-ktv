@@ -105,6 +105,7 @@ object SongOkDownloadManager {
         }
         io.execute {
             try {
+                DiagLog.add("DL", "download() 开始 标题=${song.title} 编号=${songKey(song)} 已有缓存url=${!song.downloadUrl.isNullOrBlank()}")
                 var url = buildDownloadUrl(song)
                 if (url.isEmpty()) {
                     // 首次下载偶发解析不到地址(JS 桥冷启动/节点瞬时抖动)。短暂退避后重试一次，
@@ -233,6 +234,7 @@ object SongOkDownloadManager {
         task.enqueue(object : DownloadListener2() {
             override fun taskStart(task: OkDownloadTask) {
                 lastActivityAt.set(System.currentTimeMillis())
+                DiagLog.add("DL", "taskStart attempt=$attempt host=${runCatching { java.net.URI(url).host }.getOrNull()}")
                 callbacks[key]?.onDownloadStart(song)
             }
 
@@ -244,6 +246,7 @@ object SongOkDownloadManager {
             ) {
                 httpResponseCode = responseCode
                 lastActivityAt.set(System.currentTimeMillis())
+                DiagLog.add("DL", "connectEnd HTTP=$responseCode attempt=$attempt")
             }
 
             override fun downloadFromBeginning(task: OkDownloadTask, info: BreakpointInfo, cause: ResumeFailedCause) {
@@ -269,6 +272,11 @@ object SongOkDownloadManager {
                 totalLengths.remove(key)
                 val cb = callbacks.remove(key)
                 val forcedReason = forcedRetryReasons.remove(key)
+                DiagLog.add(
+                    "DL",
+                    "taskEnd cause=$cause http=$httpResponseCode attempt=$attempt " +
+                        "real=${realCause?.javaClass?.simpleName}:${realCause?.message} forced=${forcedReason ?: "-"}",
+                )
                 if (manuallyCanceled.remove(key)) return
                 if (cause != EndCause.COMPLETED) {
                     val retryable = forcedReason != null || cause != EndCause.CANCELED
@@ -308,6 +316,7 @@ object SongOkDownloadManager {
             var downloadedFile = task.file ?: partial
             if (!downloadedFile.exists() || downloadedFile.length() < MIN_VALID_FILE_SIZE) {
                 val size = downloadedFile.takeIf(File::exists)?.length() ?: 0L
+                DiagLog.add("DL", "文件过小 size=$size attempt=$attempt")
                 clearBrokenDownload(task, target)
                 retryOrFail(song, callback, attempt, "file too small: $size", "下载文件异常，已自动清理")
                 return
@@ -330,6 +339,7 @@ object SongOkDownloadManager {
             )
             if (!inspection.valid) {
                 Log.w(TAG, "Rejecting downloaded media for ${song.title}: ${inspection.reason}")
+                DiagLog.add("DL", "文件校验不通过 reason=${inspection.reason} durationMs=${inspection.durationMs}")
                 SongFileValidator.forget(downloadedFile)
                 clearBrokenDownload(task, target)
                 pending.remove(key)
@@ -393,6 +403,7 @@ object SongOkDownloadManager {
             val idleMs = System.currentTimeMillis() - lastActivityAt.get()
             if (idleMs >= STALL_TIMEOUT_MS) {
                 Log.w(TAG, "Download stalled for ${idleMs}ms: ${song.title}, attempt=$attempt")
+                DiagLog.add("DL", "下载停滞 ${idleMs}ms 无数据 attempt=$attempt → 取消重试")
                 forcedRetryReasons[key] = "stalled for ${idleMs}ms"
                 task.cancel()
             } else {
@@ -410,6 +421,7 @@ object SongOkDownloadManager {
 
     private fun retry(song: Song, callback: DownloadCallback?, attempt: Int, reason: String) {
         Log.w(TAG, "Retrying ${song.title}, attempt=$attempt, reason=$reason")
+        DiagLog.add("DL", "重试 attempt=$attempt reason=$reason")
         val key = songKey(song)
         pending.add(key)
         progress[key] = 0
