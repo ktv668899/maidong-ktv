@@ -459,6 +459,28 @@ $BT/apksigner verify 目标名.apk
   （`persistentVideo`）、播放触摸层（`playerTouchOverlay`）、全屏播放容器（`R.id.container`）、
   启动加载遮罩（`databaseLoadingOverlay`）、手机点歌二维码浮层、全屏音量面板。
   **新增此类铺满/覆盖播放画面的 View 时，必须调用 `TvFocusStyler.suppressFill(view)`**
+- **触摸交互（触屏设备 / 触摸一体机 / 平板）**：应用以遥控器为主输入方式，触摸输入按以下约定补齐
+  （公共能力集中在 `TouchSupport.kt`，阈值一律取 `ViewConfiguration.scaledTouchSlop`）：
+  1. **全屏播放手势**（`MainActivity.installFullScreenTouchSupport`）：单指点按画面显隐控制层、
+     双击（300ms 内、2 倍 slop 容差）播放/暂停、横向拖动画面按位移比例预览并跳转进度
+     （滑过整屏宽度 = 整首歌时长）。控制层按钮 / 进度条 / 右上角二维码是子 View，会先消费
+     自己的触摸，不会触发画面手势；`persistentVideo` 只在「点按」（未超过 slop）时进全屏；
+  2. **触摸定时器**（`MainActivity.dispatchTouchEvent`）：手指按下期间暂停「全屏控制层 5s 自动收起」
+     与「自动进全屏」倒计时，抬手 / 取消后重新计时（`onUserInteraction` 在 `touchSequenceActive`
+     为真时不再启动自动全屏）。拖动全屏进度条（SeekBar 的触摸监听 + `onStartTrackingTouch`）
+     同样顺延收起倒计时；`updateFullScreenProgress` 在 `fullScreenSeeking` 为真时既不改进度
+     也不改时间文字（否则拖动 / 滑动预览会被 500ms 的 `lyricTicker` 覆盖）；
+  3. **触摸模式不抢焦点**：`setFullScreenChromeVisible(true)` 在 `TouchSupport.isTouchMode` 为真时
+     不 `requestFocus()`，避免触屏点开控制层时第一个按钮被套上橙色焦点环（遥控器行为不变）；
+  4. **两列目录不按行号猜歌**：ListView 的 item 点击 / 长按只在单列模式（排行 / 已点 / 下载 / 已唱，
+     见 `isSingleColumnSongList()`）生效；两列目录由行内卡片自己的 click / longClick 处理
+     （`SongListAdapter.configureSongCard`），否则触屏点到行间空白会按行号取到另一首歌；
+  5. **设置页开关行整行可点**：`SettingsListAdapter` 的开关行 `isClickable = true` 并把点击转发给
+     Switch 本身（`toggle.performClick()`，保持勾选态同步），行本身用
+     `TvFocusStyler.suppressFill(row, focusable = false)` 排除在遥控器焦点链外，方向键导航不变；
+  6. **按压反馈统一走 `TouchSupport.installPressScale(view, …)`**（返回 false，不拦截事件）。
+     新增触屏可点的自定义 View / Adapter 请复用这些 helper，不要再各自写一套 OnTouchListener
+     阈值判断；`EqSlider` 的「必须按住滑块才拖动」规则保持不变（见下方调音弹窗条目）。
 - **音量默认值**：`KtvStore.DEFAULT_MUSIC_VOLUME`（当前 85%）是唯一来源，
   `KtvStore` 默认值与 `optInt` 兜底、`MainActivity.musicVolume` 初值、调音弹窗「默认」按钮
   都引用它；远程页面 `assets/mobile/{index.html,app.js}` 的默认值需手工跟改

@@ -32,6 +32,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -2448,9 +2449,8 @@ class MainActivity : AppCompatActivity() {
 
         fullScreenContainer!!.removeAllViews()
         fullScreenContainer!!.setBackgroundColor(Color.TRANSPARENT)
-        fullScreenContainer!!.setOnClickListener {
-            setFullScreenChromeVisible(!fullScreenChromeVisible)
-        }
+        // 全屏播放的触摸手势：点按显隐控制层 / 双击播放暂停 / 横向拖动调进度。
+        installFullScreenTouchSupport(fullScreenContainer!!)
 
         val header = LinearLayout(this)
         header.setGravity(Gravity.CENTER_VERTICAL)
@@ -2593,6 +2593,14 @@ class MainActivity : AppCompatActivity() {
         fullScreenSeekBar = SeekBar(this).apply {
             max = 1
             isFocusable = true
+            // 触屏拖动进度条期间不要把控制层收走，抬手后重新计时。
+            setOnTouchListener(OnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> main.removeCallbacks(hideFullScreenChromeRunnable)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> rescheduleFullScreenChromeHide()
+                }
+                false
+            })
             setOnSeekBarChangeListener(object : OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
@@ -2603,6 +2611,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {
                     fullScreenSeeking = true
+                    main.removeCallbacks(hideFullScreenChromeRunnable)
                 }
 
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {
@@ -2614,6 +2623,7 @@ class MainActivity : AppCompatActivity() {
                     fullScreenSeeking = false
                     updateLyricView()
                     persistRuntimeState()
+                    rescheduleFullScreenChromeHide()
                 }
             })
         }
@@ -2642,6 +2652,8 @@ class MainActivity : AppCompatActivity() {
         if (!isFullScreen || player == null || fullScreenContainer == null) return
         fullScreenContainer!!.removeAllViews()
         fullScreenContainer!!.setOnClickListener(null)
+        fullScreenContainer!!.setOnTouchListener(null)
+        resetFullScreenTouchState()
         fullScreenContainer!!.setVisibility(View.GONE)
         isFullScreen = false
         playerReturnHost?.let {
@@ -2677,9 +2689,141 @@ class MainActivity : AppCompatActivity() {
         main.removeCallbacks(hideFullScreenChromeRunnable)
         if (visible && isFullScreen) {
             val controls = fullScreenControls
-            if (controls != null && !controls.hasFocus()) {
+            // 触摸模式下不抢焦点：触屏用户点开控制层时不该看到第一个按钮被套上橙色焦点环。
+            if (controls != null && !controls.hasFocus() && !TouchSupport.isTouchMode(window?.decorView)) {
                 controls.getChildAt(0)?.requestFocus()
             }
+            main.postDelayed(hideFullScreenChromeRunnable, 5000L)
+        }
+    }
+
+    /**
+     * 全屏播放的触摸手势支持（触屏设备没有遥控器时的完整操作）：
+     * - 单指点按画面：显示 / 隐藏控制层（与遥控器确认键一致）；
+     * - 双击画面：播放 / 暂停；
+     * - 横向拖动画面：按位移比例预览并跳转播放进度（等价于拖动底部进度条，带时间预览）。
+     *
+     * 控制层按钮、进度条、右上角二维码都是可点击 / 可拖动的子 View，会先消费自己的触摸事件，
+     * 不会走到这里；只有点在画面空白处才进入手势判断。
+     */
+    private fun installFullScreenTouchSupport(container: FrameLayout) {
+        // 保留 click 监听：无障碍服务 / 外接键盘仍可通过 performClick 触发。
+        container.setOnClickListener { setFullScreenChromeVisible(!fullScreenChromeVisible) }
+        container.setOnTouchListener(OnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    fsTouchDownX = event.x
+                    fsTouchDownY = event.y
+                    fsScrubbing = false
+                    fsScrubTarget = -1
+                    // 手指还按在屏幕上时不要把控制层收走。
+                    main.removeCallbacks(hideFullScreenChromeRunnable)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - fsTouchDownX
+                    val dy = event.y - fsTouchDownY
+                    if (!fsScrubbing && TouchSupport.isHorizontalDrag(this, dx, dy)) {
+                        beginFullScreenScrub()
+                    }
+                    if (fsScrubbing) updateFullScreenScrub(dx, view.width)
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (fsScrubbing) {
+                        finishFullScreenScrub(true)
+                    } else if (!TouchSupport.movedBeyondSlop(this, fsTouchDownX, fsTouchDownY, event.x, event.y)) {
+                        onFullScreenTap(event.x, event.y)
+                    }
+                    rescheduleFullScreenChromeHide()
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (fsScrubbing) finishFullScreenScrub(false)
+                    rescheduleFullScreenChromeHide()
+                }
+            }
+            true
+        })
+    }
+
+    /** 重置全屏手势状态（退出全屏时调用，避免残留的拖动/双击状态影响下次进入）。 */
+    private fun resetFullScreenTouchState() {
+        fsTouchDownX = 0f
+        fsTouchDownY = 0f
+        fsScrubbing = false
+        fsScrubStartProgress = 0
+        fsScrubTarget = -1
+        fsLastTapAt = 0L
+        fsLastTapX = 0f
+        fsLastTapY = 0f
+    }
+
+    /** 开始横向拖动调进度：亮出控制层并冻结进度刷新，由 [updateFullScreenScrub] 接管进度条与时间。 */
+    private fun beginFullScreenScrub() {
+        fsScrubbing = true
+        fsScrubTarget = -1
+        fullScreenSeeking = true
+        fsScrubStartProgress = fullScreenSeekBar?.progress ?: 0
+        if (!fullScreenChromeVisible) setFullScreenChromeVisible(true)
+        main.removeCallbacks(hideFullScreenChromeRunnable)
+    }
+
+    /** 按横向位移更新进度预览：滑过整屏宽度 = 整首歌时长。 */
+    private fun updateFullScreenScrub(dx: Float, width: Int) {
+        val seekBar = fullScreenSeekBar ?: return
+        val duration = max(0, seekBar.max)
+        if (duration <= 0) return
+        val span = max(1, width)
+        val delta = (dx / span * duration).toInt()
+        val target = (fsScrubStartProgress + delta).coerceIn(0, duration)
+        fsScrubTarget = target
+        if (seekBar.progress != target) seekBar.progress = target
+        fullScreenTime?.text = formatPlaybackTime(target) + " / " + formatPlaybackTime(duration)
+    }
+
+    /**
+     * 结束拖动：commit=true 时真正跳转播放位置（与进度条 onStopTrackingTouch 等价），
+     * commit=false（手势被取消）时把进度显示还原到播放器真实位置。
+     */
+    private fun finishFullScreenScrub(commit: Boolean) {
+        val target = fsScrubTarget
+        fsScrubbing = false
+        fsScrubTarget = -1
+        if (commit && target >= 0) {
+            runCatching {
+                player?.seekTo(target)
+                prepareExternalVocal(currentSong, target)
+            }
+            updateLyricView()
+            persistRuntimeState()
+            fullScreenSeeking = false
+            val duration = max(0, fullScreenSeekBar?.max ?: 0)
+            fullScreenSeekBar?.progress = target
+            fullScreenTime?.text = formatPlaybackTime(target) + " / " + formatPlaybackTime(duration)
+        } else {
+            fullScreenSeeking = false
+            updateFullScreenProgress()
+        }
+    }
+
+    /** 画面点按：单击显隐控制层，300ms 内的第二次点按视为双击 → 播放/暂停。 */
+    private fun onFullScreenTap(x: Float, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        if (TouchSupport.isDoubleTap(this, fsLastTapAt, fsLastTapX, fsLastTapY, now, x, y)) {
+            fsLastTapAt = 0L
+            togglePlay()
+            // 双击后保持控制层可见并重新计时，方便接着操作。
+            setFullScreenChromeVisible(true)
+            return
+        }
+        fsLastTapAt = now
+        fsLastTapX = x
+        fsLastTapY = y
+        setFullScreenChromeVisible(!fullScreenChromeVisible)
+    }
+
+    /** 重新开始全屏控制层的自动收起倒计时（仅当控制层可见且仍处于全屏时生效）。 */
+    private fun rescheduleFullScreenChromeHide() {
+        main.removeCallbacks(hideFullScreenChromeRunnable)
+        if (isFullScreen && fullScreenChromeVisible) {
             main.postDelayed(hideFullScreenChromeRunnable, 5000L)
         }
     }
@@ -2690,8 +2834,11 @@ class MainActivity : AppCompatActivity() {
             val duration = max(0, player!!.duration)
             val position = max(0, player!!.currentPosition)
             if (duration > 0) fullScreenSeekBar!!.max = duration
-            if (!fullScreenSeeking) fullScreenSeekBar!!.progress = min(position, max(1, duration))
-            fullScreenTime?.text = formatPlaybackTime(position) + " / " + formatPlaybackTime(duration)
+            // 拖动进度条 / 横向滑动预览期间不要覆盖用户正在选的进度与时间显示。
+            if (!fullScreenSeeking) {
+                fullScreenSeekBar!!.progress = min(position, max(1, duration))
+                fullScreenTime?.text = formatPlaybackTime(position) + " / " + formatPlaybackTime(duration)
+            }
         }
     }
 
@@ -7055,6 +7202,17 @@ class MainActivity : AppCompatActivity() {
             setFullScreenChromeVisible(false)
         }
     }
+
+    // ── 全屏播放触摸手势状态（点按显隐控制层 / 双击播放暂停 / 横向拖动调进度）──
+    private var touchSequenceActive = false
+    private var fsTouchDownX = 0f
+    private var fsTouchDownY = 0f
+    private var fsScrubbing = false
+    private var fsScrubStartProgress = 0
+    private var fsScrubTarget = -1
+    private var fsLastTapAt = 0L
+    private var fsLastTapX = 0f
+    private var fsLastTapY = 0f
     private var playbackModeNotice: TextView? = null
     private var songIntroNotice: TextView? = null
     private var songIntroIcon: TextView? = null
@@ -7387,8 +7545,21 @@ class MainActivity : AppCompatActivity() {
         movePlayerToHost(homePlayerHost)
         listOfNotNull(homePlayerHost, subPagePlayerHost).forEach(::bindPlayerHostFocus)
         // The persistent video surface sits above its placeholder; forward touch entry to full screen too.
+        // 只有「点按」才进全屏：拖动（手指移动超过系统阈值）不触发，避免触屏误触。
+        var videoTouchDownX = 0f
+        var videoTouchDownY = 0f
         persistentVideo.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_UP) showFullScreenPlayer()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    videoTouchDownX = event.x
+                    videoTouchDownY = event.y
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!TouchSupport.movedBeyondSlop(this, videoTouchDownX, videoTouchDownY, event.x, event.y)) {
+                        showFullScreenPlayer()
+                    }
+                }
+            }
             true
         }
 
@@ -7444,6 +7615,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@OnItemClickListener
             }
+            // 两列目录模式（搜索/歌单/歌手歌曲/本地/收藏等）：一行两首歌，行内卡片自己处理点按
+            // （见 SongListAdapter.configureSongCard）。触屏点到行间空白时 ListView 会回调这里，
+            // 若按「行号」取 visibleSongs[position] 会点到另一首歌，因此这里只兜底单列模式。
+            if (!isSingleColumnSongList()) return@OnItemClickListener
             if (position < visibleSongs.size) {
                 val song = visibleSongs.get(position)
                 if (currentTabIndex == -1) {
@@ -7475,6 +7650,8 @@ class MainActivity : AppCompatActivity() {
         })
         songList!!.setOnItemLongClickListener(OnItemLongClickListener { parent: AdapterView<*>?, view: View?, position: Int, id: kotlin.Long ->
             if ("settings" == browseMode || "singer_list" == browseMode) return@OnItemLongClickListener false
+            // 两列目录: 长按由行内卡片自己的 OnLongClickListener 处理，这里不按行号猜歌曲。
+            if (!isSingleColumnSongList()) return@OnItemLongClickListener false
             if (position < 0 || position >= visibleSongs.size) return@OnItemLongClickListener false
             val song = visibleSongs.get(position)
             if (currentTabIndex == 4) {
@@ -7492,6 +7669,14 @@ class MainActivity : AppCompatActivity() {
             true
         })
     }
+
+    /**
+     * 当前歌曲列表是否为「单列」模式（排行 / 已点 / 下载 / 已唱）。
+     * 与 [SongListAdapter] 的列数规则保持一致：其余模式都是两列目录（一行两首歌），
+     * 点按/长按由行内卡片自己处理，ListView 的 item 回调不能按行号去猜歌曲。
+     */
+    private fun isSingleColumnSongList(): Boolean =
+        browseMode == "rank" || browseMode == "ordered" || browseMode == "downloads" || browseMode == "sang"
 
     /**
      * 首页 - 仿原版3列布局(视频+4卡片+新歌榜海报)
@@ -8123,15 +8308,8 @@ class MainActivity : AppCompatActivity() {
             view.isFocusable = true
             view.isFocusableInTouchMode = false
         }
-        view.setOnTouchListener { target, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN ->
-                    target.animate().scaleX(0.94f).scaleY(0.94f).alpha(0.84f).setDuration(80L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    target.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120L).start()
-            }
-            false
-        }
+        // 触屏按压反馈：按下略缩 + 降透明度，抬起回弹；不拦截事件，点击/长按照常触发。
+        TouchSupport.installPressScale(view, pressedScale = 0.94f, pressedAlpha = 0.84f)
     }
 
     private fun configureTvFocusNavigation() {
@@ -10616,7 +10794,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserInteraction() {
         super.onUserInteraction()
-        if (!isFullScreen) scheduleAutoFullscreen()
+        // 手指还按在屏幕上时不要启动「自动全屏」倒计时（抬手后由 dispatchTouchEvent 重新计时）。
+        if (!isFullScreen && !touchSequenceActive) scheduleAutoFullscreen()
     }
 
     private fun busy(show: Boolean, message: String?) {
@@ -10795,6 +10974,33 @@ class MainActivity : AppCompatActivity() {
         } else if (requestCode == REQUEST_MIC_PERMISSION) {
             Log.w(TAG, "麦克风权限被拒绝: 部分设备将无麦克风演唱声音输出")
         }
+    }
+
+    /**
+     * 触摸交互总入口（补充遥控器之外的触屏输入）。
+     *
+     * 手指按下期间暂停「全屏控制层自动隐藏」与「自动进全屏」两个定时器，抬手 / 取消后重新计时，
+     * 避免用户正在点按、拖动进度或操作控制层时界面自己变化（原先定时器到点会在手指下把
+     * 控制层收走 / 突然切进全屏）。具体的手势识别在各 View 上：全屏画面见
+     * [installFullScreenTouchSupport]，进度条见 [showFullScreenPlayer] 里的 SeekBar 触摸监听。
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchSequenceActive = true
+                main.removeCallbacks(autoFullscreenRunnable)
+                if (isFullScreen) main.removeCallbacks(hideFullScreenChromeRunnable)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touchSequenceActive = false
+                if (isFullScreen) {
+                    rescheduleFullScreenChromeHide()
+                } else {
+                    scheduleAutoFullscreen()
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
