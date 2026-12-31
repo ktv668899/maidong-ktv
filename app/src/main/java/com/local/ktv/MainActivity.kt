@@ -283,6 +283,8 @@ class MainActivity : AppCompatActivity() {
      * @return 当前播放的歌曲,未播放时返回 null
      */
     var currentSong: Song? = null
+    /** 最近一次下载失败的歌：源站 403 恢复提示里「重试取址」直接重下这一首。 */
+    @Volatile private var lastFailedDownloadSong: Song? = null
         private set
     private var currentVocalPath = ""
     private var lyricCurrent: TextView? = null
@@ -533,10 +535,17 @@ class MainActivity : AppCompatActivity() {
                     .setTitle("歌曲源临时受限")
                     .setMessage(
                         "歌曲源在当前网络(公网 IP)下暂时无法获取新歌播放地址(风控/试用窗口)。\n\n" +
-                            "解决办法：重启光猫/路由器重新拨号更换公网 IP，恢复后即可继续点歌。\n\n" +
+                            "换网络(手机热点/切 Wi-Fi/重启光猫重拨)拿到新的公网 IP 后立即恢复；" +
+                            "在 App 里换设备号、换源参数都没用——额度是按出口 IP 记的。\n\n" +
                             "已缓存的歌曲不受影响，可正常播放。",
                     )
-                    .setPositiveButton("知道了", null)
+                    .setPositiveButton("重试取址") { _, _ -> retryAfterSourceRecovered() }
+                    .setNeutralButton("网络设置") { _, _ ->
+                        runCatching {
+                            startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
+                        }.onFailure { toast("无法打开系统网络设置") }
+                    }
+                    .setNegativeButton("知道了", null)
                     .create()
                     .showForTv(DialogInterface.BUTTON_POSITIVE)
             }
@@ -2044,6 +2053,25 @@ class MainActivity : AppCompatActivity() {
             if (currentPage == sourcePage) restoreFocusBookmark(sourceFocus, sourceView)
         }
         return this
+    }
+
+    /**
+     * 403 风控提示里的「重试取址」：换完网络后不退出重进，直接重建歌曲源会话并重下最近失败的那首。
+     * 出口 IP 未变时重试仍会 403（提示会再次出现），符合预期。
+     */
+    private fun retryAfterSourceRecovered() {
+        SongApiClient.resetSourceSession()
+        SongUrlResolver.refreshHosts()
+        Eac19WindowGuard.noteUrlOk()
+        val song = lastFailedDownloadSong ?: currentSong
+        if (song == null) {
+            toast("请重新点一首歌")
+            return
+        }
+        lastFailedDownloadSong = null
+        DiagLog.add("MAIN", "403 后重试取址 标题=${song.title}")
+        toast("正在重试：${song.title}")
+        downloadSong(song)
     }
 
     private fun showExitDialog() {
@@ -5735,7 +5763,9 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_dialog_panel)
             addView(titleView, LinearLayout.LayoutParams(-1, -2))
-            addView(scroll, LinearLayout.LayoutParams(-1, 0))
+            // weight=1：列表区吃掉窗口剩余高度，内容超出时 ScrollView 必然可滚动，
+            // 不再靠"按内容量高"去猜窗口高度（会被弹窗装饰边距挤掉底部、导致裁切且滚不动）。
+            addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(actions, LinearLayout.LayoutParams(-1, -2))
         }
         var dialogRef: AlertDialog? = null
@@ -5752,30 +5782,17 @@ class MainActivity : AppCompatActivity() {
             TvFocusStyler.installAction(this)
         }
 
-        /** 按内容实测高度收敛弹窗：标题+按钮栏固定，中间列表区超出时内部滚动。 */
+        /**
+         * 弹窗固定为屏幕 82% 高、最宽 640dp：标题与底部按钮栏固定，
+         * 中间列表区用 weight 填满剩余空间，源多了/检测结果变长时在列表区内部滚动。
+         */
         fun resizeDialog() {
             val metrics = resources.displayMetrics
             val width = min(dp(640), (metrics.widthPixels * 0.9f).toInt())
-            val availHeight = (metrics.heightPixels * 0.9f).toInt()
-            titleView.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            )
-            actions.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            )
-            inner.measure(
-                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.AT_MOST),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
-            )
-            val chrome = titleView.measuredHeight + actions.measuredHeight + dp(8)
-            val maxScroll = (availHeight - chrome).coerceAtLeast(dp(100))
-            val scrollHeight = inner.measuredHeight.coerceAtMost(maxScroll)
-            scroll.layoutParams = scroll.layoutParams.apply { height = scrollHeight }
+            val height = (metrics.heightPixels * 0.82f).toInt()
             dialogRef?.window?.apply {
                 setGravity(Gravity.CENTER)
-                setLayout(width, chrome + scrollHeight)
+                setLayout(width, height)
             }
         }
 
@@ -6199,6 +6216,7 @@ class MainActivity : AppCompatActivity() {
                     if (currentSong?.equals(song) == true) hideDownloadProgress()
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
                     DiagLog.add("MAIN", "下载失败 标题=${song.title} 原因=$error")
+                    lastFailedDownloadSong = song
                     showDownloadDiagDialog(song, error)
                 })
             }
