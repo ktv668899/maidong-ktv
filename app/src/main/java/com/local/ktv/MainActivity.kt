@@ -5716,7 +5716,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.rgb(24, 17, 45))
             addView(inner)
         }
-        lateinit var dialog: AlertDialog
+        var dialogRef: AlertDialog? = null
 
         fun smallButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
@@ -5734,7 +5734,8 @@ class MainActivity : AppCompatActivity() {
             listBox.removeAllViews()
             val hosts = SongSourceConfig.hosts()
             header.text = (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +
-                "（${hosts.size} 个），检测歌曲编号 $musicno；真歌地址须为 <编号>.ts，公告/demo 地址会被自动拒绝并换源。"
+                "（${hosts.size} 个），检测歌曲编号 $musicno；真歌地址须为 <编号>.ts，公告/demo 地址会被自动拒绝并换源。" +
+                if (hosts.isEmpty()) "\n源池为空：点「添加源」手动输入，或点「恢复默认」。" else ""
             hosts.forEachIndexed { index, host ->
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
@@ -5745,7 +5746,7 @@ class MainActivity : AppCompatActivity() {
                     text = "${index + 1}. $host"
                     textSize = 14f
                     setTextColor(Color.WHITE)
-                    setTextIsSelectable(true)
+                    // 不设 setTextIsSelectable：可选文本会吞掉竖向拖动手势，导致弹窗滑不动。
                 }
                 row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
                 row.addView(smallButton("检测") {
@@ -5755,13 +5756,20 @@ class MainActivity : AppCompatActivity() {
                             .getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
                         DiagLog.add("PROBE", "$host -> $r")
                         main.post {
-                            if (dialog.isShowing) name.text = "${index + 1}. $host\n    $r"
+                            if (dialogRef?.isShowing == true) {
+                                name.text = "${index + 1}. $host\n    $r"
+                                dialogRef?.let { fitDialogToScreen(it, scroll, inner, preferredWidthDp = 640, widthRatio = 0.9f) }
+                            }
                         }
                     }
                 }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
                 row.addView(smallButton("删除") {
-                    SongSourceConfig.save(hosts.filterNot { it == host })
+                    // 用最新列表计算，避免连点删除时拿到旧快照把已删源又写回去。
+                    val remaining = SongSourceConfig.hosts().filterNot { it == host }
+                    SongSourceConfig.save(remaining)
                     applySourceChange()
+                    DiagLog.add("SRC", "删除源 $host，剩余 ${remaining.size} 个")
+                    if (remaining.isEmpty()) toast("源池已清空，可点「添加源」或「恢复默认」")
                     refresh()
                 }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
                 listBox.addView(row, LinearLayout.LayoutParams(-1, -2))
@@ -5779,7 +5787,10 @@ class MainActivity : AppCompatActivity() {
                         .getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
                     DiagLog.add("PROBE", "源池检测 编号=$musicno | $report")
                     main.post {
-                        if (dialog.isShowing) header.text = "检测结果（编号 $musicno）：\n$report"
+                        if (dialogRef?.isShowing == true) {
+                            header.text = "检测结果（编号 $musicno）：\n$report"
+                            dialogRef?.let { fitDialogToScreen(it, scroll, inner, preferredWidthDp = 640, widthRatio = 0.9f) }
+                        }
                     }
                 }
             }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
@@ -5790,16 +5801,24 @@ class MainActivity : AppCompatActivity() {
                 toast("已恢复内置默认源池")
             }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
             listBox.addView(actions, LinearLayout.LayoutParams(-1, -2))
+            // 行数/行高变化后重新适配弹窗高度，保证内容超出时内部可滚动、不裁切。
+            dialogRef?.takeIf { it.isShowing }?.let {
+                fitDialogToScreen(it, scroll, inner, preferredWidthDp = 640, widthRatio = 0.9f)
+            }
         }
 
-        dialog = AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("歌曲源")
             .setView(scroll)
             .setNegativeButton("关闭", null)
             .create()
+        dialogRef = dialog
         refresh()
         dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) {
-            fitDialogToScreen(dialog, scroll, scroll, preferredWidthDp = 640, widthRatio = 0.9f)
+            // 第二个参数是滚动容器、第三个是内容：必须传内层 LinearLayout，
+            // 若把 ScrollView 自己当内容量高，测到的高度被钳到屏高后滚不动。
+            fitDialogToScreen(dialog, scroll, inner, preferredWidthDp = 640, widthRatio = 0.9f)
+            scroll.isVerticalScrollBarEnabled = true
         }
     }
 

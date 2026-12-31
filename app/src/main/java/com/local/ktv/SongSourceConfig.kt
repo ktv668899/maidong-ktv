@@ -28,6 +28,7 @@ object SongSourceConfig {
      */
     val DEFAULT_HOSTS: List<String> = listOf(
         "http://e.ac19.cn",
+        "http://gz.ac16.vip",
         "http://w345.my",
         "http://desktok.top",
         "http://zk.ktv1.top:6677",
@@ -53,19 +54,26 @@ object SongSourceConfig {
         }
     }
 
-    /** 当前生效的源池（用户配置优先，未配置用默认池）。 */
+    /**
+     * 当前生效的源池（用户配置优先，未配置用默认池）。
+     * 注意：用户把源全部删掉时返回**空列表**（尊重用户选择，不偷偷恢复默认）。
+     */
     fun hosts(): List<String> = cached ?: load().also { cached = it }
 
     private fun load(): List<String> {
-        val saved = prefs?.getString(KEY_HOSTS, null)?.takeIf { it.isNotBlank() } ?: return DEFAULT_HOSTS
-        val clean = saved.split('\n').mapNotNull { normalize(it) }.distinct()
-        return clean.ifEmpty { DEFAULT_HOSTS }
+        val p = prefs ?: return DEFAULT_HOSTS
+        // 没保存过 → 默认池；保存过（哪怕保存的是空串）→ 严格按保存内容来。
+        if (!p.contains(KEY_HOSTS)) return DEFAULT_HOSTS
+        val saved = p.getString(KEY_HOSTS, "").orEmpty()
+        if (saved.isBlank()) return emptyList()
+        return saved.split('\n').mapNotNull { normalize(it) }.distinct()
     }
 
     fun save(hosts: List<String>) {
         val clean = hosts.mapNotNull { normalize(it) }.distinct()
+        // 用 contains(KEY_HOSTS) 区分「没配置」和「配置为空」：空列表也要落盘，避免删光后自动恢复默认。
         prefs?.edit()?.putString(KEY_HOSTS, clean.joinToString("\n"))?.apply()
-        cached = clean.ifEmpty { DEFAULT_HOSTS }
+        cached = clean
         version++
     }
 
@@ -76,7 +84,7 @@ object SongSourceConfig {
     }
 
     /** 是否处于「用户自定义」状态（用于界面提示）。 */
-    fun isCustomized(): Boolean = prefs?.getString(KEY_HOSTS, null).isNullOrBlank().not()
+    fun isCustomized(): Boolean = prefs?.contains(KEY_HOSTS) == true
 
     /**
      * 把用户输入规整成合法 host：`e.ac19.cn` / `http://e.ac19.cn/` → `http://e.ac19.cn`；

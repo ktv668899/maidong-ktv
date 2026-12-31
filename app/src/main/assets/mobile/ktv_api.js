@@ -16,7 +16,7 @@
 (function(global) {
   'use strict';
 
-  // KTV_BRIDGE_API: 10 (Android 缓存校验标记，请勿删除)
+  // KTV_BRIDGE_API: 11 (Android 缓存校验标记，请勿删除)
 
   // ─── 配置 ──────────────────────────────────────────
   var CONFIG = {
@@ -26,13 +26,18 @@
     VN:      '4.100.5.11121504',
     VER:     '4',
     // 歌曲源池(运行时按可用性自动排序: 成功源置顶、失败源沉底)。
-    // 2026-12-31 实测: e.ac19.cn 返回真歌(txog.ktvsky.com/.../<musicno>.ts);
-    // mm.kk456.top 把任何歌都换成「版本停用公告」文件(wb66.cn, 18,248,220 字节);
-    // zk.ktv1.top:6677 的 do.php 超时/500; w.w345.my 只剩 HTML 跳转; desktok.top 404。
+    // 2026-12-31 实测: e.ac19.cn 对「新鲜出口 IP」返回真歌(txog.ktvsky.com/.../<musicno>.ts),
+    //   但出口 IP 有约 10 分钟试用窗口(trial_times:2 × trial_duration:5), 窗口外 do.php 返回
+    //   HTTP 403 风控(换公网 IP / 重启光猫 / 手机热点立即恢复, 与设备号无关);
+    // gz.ac16.vip 是同类上游(gitee yangyachao-X 3.0.4)的新备用入口, 当前 do.php 上游 500;
+    // mm.kk456.top 代理多上游节点, 按 (musicno+ls+device) 哈希路由, 多数节点返回「版本停用公告」
+    //   (wb66.cn, 18,248,220 字节), 换 ls=0/2 有机会命中真源节点;
+    // zk.ktv1.top:6677 / w345.my 的 do.php 上游失败; w.w345.my / desktok.top 已 404/403。
     // 失效源留作后备即可 —— 取址结果会过 isTrustedSongUrl 校验, 公告地址会被拒并自动换源。
     // 用户可在 App「设置 → 歌曲源」里覆盖本列表(桥会把 hosts 传进 new KtvApi)。
     HOSTS:   [
       'http://e.ac19.cn',
+      'http://gz.ac16.vip',
       'http://w345.my',
       'http://desktok.top',
       'http://zk.ktv1.top:6677',
@@ -225,7 +230,9 @@
     this.tokens = {};
     // 歌曲源自动排序: 维护一份"当前优先级"列表(运行时可变)。
     // 某源解析失败时把它挪到队尾, 下次点歌优先尝试更可靠的源。
-    this.sourceOrder = (options.hosts && options.hosts.length ? options.hosts : CONFIG.HOSTS).slice();
+    // 注意: 用户把源池删空时桥会传空数组, 此时必须尊重为空(不能再回退 CONFIG.HOSTS, 否则"删了又恢复")。
+    this.sourceOrder = (options.hosts && typeof options.hosts.length === 'number'
+      ? options.hosts : CONFIG.HOSTS).slice();
     // 与 test_ktv_unified.py 一致：首次设备加最多 3 次换设备重试。
     // 用全局 isFinite 而非 Number.isFinite(后者是 ES6, Chromium 33 上没有)。
     this.maxDeviceRetries = isFinite(Number(options.maxDeviceRetries))
@@ -370,8 +377,9 @@
       var self = this;
       var lastDetail = '';
       var lastAttemptHost = '';
-      // 各源同后台, 只试 ls=1(其余 ls 值会被其风控直接拒绝, 反复试会放大请求量)。
-      var lsValues = ['1'];
+      // 优先 ls=1; mm.kk456.top 这类代理按 (musicno+ls+device) 哈希选上游节点,
+      // 命中「公告/错号」时换 ls=0/2 可能路由到有真源的节点(同类上游 3.0.4 的做法)。
+      var lsValues = ['1', '0', '2'];
 
       // 原实现是 async/await 的三重循环, 此处改写为等价的串行 Promise 链
       // (Android 4.4 的 WebView 不支持 async/await):
@@ -382,17 +390,21 @@
         if (lsi >= lsValues.length || state.hostOk) return Promise.resolve(null);
         var ls = lsValues[lsi];
         return self._fetchSongUrl(host, musicno, token, ls, resolution, h265).then(function(data) {
-          // token 恒定不变; do.php 403"检测到异常行为"是风控限流, 与 token 过期无关。
-          // 失败时同 token 短退避重试一次, 不再清 token 重取 i.php。
+          // token 恒定不变; do.php 403"检测到异常行为"是出口 IP 风控/试用窗口到期,
+          // 与 token 过期无关, 换 ls 也没用 —— 直接放弃该源换下一个。
           if (data.code !== 200) {
-            state.hostDetail = 'do.php code=' + data.code + ' http=' + (data.httpStatus || 0);
-            self._log(state.hostDetail + ' for ' + musicno + ' ls=' + ls + '; retry once with same token');
-            return sleep(3000).then(function() {
-              return self._fetchSongUrl(host, musicno, token, ls, resolution, h265);
-            });
+            // do.php 层失败(403 出口 IP 风控 / 500 上游失败 / 超时): 换 ls 无意义且慢, 直接换下一个源。
+            state.hostDetail = (data.httpStatus === 403 || data.code === 403)
+              ? 'do.php HTTP 403 出口IP风控/试用窗口到期'
+              : 'do.php code=' + data.code + ' http=' + (data.httpStatus || 0);
+            state.hostBlocked = true;
+            self._log(state.hostDetail + ' for ' + musicno + ' ls=' + ls + '; skip host');
+            return Promise.resolve(null);
           }
           return data;
         }).then(function(data) {
+          if (data && data.__retry) return attemptLs(host, token, lsi + 1, state);
+          if (!data) return null;
           if (data && data.code === 200) {
             var songUrl = data.data || '';
             if (songUrl && /^https?:\/\//i.test(songUrl) && !isTrustedSongUrl(songUrl, musicno)) {
@@ -430,7 +442,7 @@
             self.demoteSource(host);
             return attemptHosts(order, hostIndex + 1);
           }
-          var state = {hostOk: false, hostDetail: ''};
+          var state = {hostOk: false, hostDetail: '', hostBlocked: false};
           return attemptLs(host, token, 0, state).then(function(result) {
             if (result) return result;
             // 该源所有 ls 都未取到有效 URL → 判定解析失败, 排到最后。
