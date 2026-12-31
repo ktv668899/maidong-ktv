@@ -1,6 +1,8 @@
 package com.local.ktv
 
 import android.content.Context
+import android.database.Cursor
+import android.provider.MediaStore
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
@@ -15,27 +17,56 @@ import java.util.Collections
  * 公开开源社区维护的歌词 / 音频兜底源。
  *
  * 设计原则：
- *  - 只接**合法公开**的接口，不接商业平台的非官方音频接口；
+ *  - 只接**合法公开**的接口与用户自有音频，不接商业平台的非官方音频接口；
  *  - 歌词：LRCLIB（开源社区维护的同步 LRC 数据库，免 Key、免登录，已实测中文歌曲可用）；
- *  - 音频：内置 Openverse / Internet Archive 的 CC / 公共领域开放音频索引，
- *    另支持用户在「设置 → 歌曲源」里填一个自己有权限使用的在线音频源地址
+ *  - 音频主路径：本机媒体库（用户自己放进平板的 mp3/m4a/flac 等，按歌名/歌手匹配）
+ *    + 用户在「设置 → 歌曲源 → 在线音频源」填的自己有权限使用的音频接口
  *    （约定 `GET <endpoint>?title=&artist=` → `{"audioUrl":"...","lrc":"..."}`，
  *    也兼容自建 Navidrome/Subsonic 前置代理）；
- *  - 全部请求带 8s 超时、LRCLIB 结果落盘缓存，失败静默返回 null，不影响 MV 主链路。
+ *  - Openverse / Internet Archive 是 CC/公共领域开放音频索引，与中文 KTV 曲库几乎不重合，
+ *    且本地实测常超时，因此默认关闭，仅在用户手动打开时才查；
+ *  - 全部网络请求带 5s 超时、LRCLIB 结果落盘缓存，失败静默返回 null。
  */
 object CommunityMediaSources {
     data class AudioHit(val url: String, val source: String, val lrc: String?, val license: String?)
 
     private const val PREFS = "ktv_community_media"
     private const val KEY_AUDIO_ENDPOINT = "audio_endpoint"
-    private const val TIMEOUT_MS = 8_000
+    private const val KEY_AUDIO_FIRST = "audio_first"
+    private const val KEY_PUBLIC_AUDIO = "public_audio_search"
+    private const val TIMEOUT_MS = 5_000
     private const val MAX_BYTES = 1_200_000
+    private const val LOCAL_MATCH_SCORE = 0.55
 
     @Volatile private var ctx: Context? = null
     private val memoryLyrics = Collections.synchronizedMap(HashMap<String, String>())
+    @Volatile private var localScanAt = 0L
+    @Volatile private var localHits: List<LocalTrack> = emptyList()
+
+    private data class LocalTrack(val id: Long, val title: String, val artist: String, val name: String)
 
     fun init(context: Context) {
         ctx = context.applicationContext
+    }
+
+    /** 点歌优先走「音频 + LRCLIB 同步歌词」，命中即跳过视频下载（默认开）。 */
+    fun audioFirstEnabled(): Boolean = ctx
+        ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        ?.getBoolean(KEY_AUDIO_FIRST, true) != false
+
+    fun setAudioFirstEnabled(enabled: Boolean) {
+        ctx?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.edit()
+            ?.putBoolean(KEY_AUDIO_FIRST, enabled)?.apply()
+    }
+
+    /** 是否额外查询 Openverse / Internet Archive（默认关：实测不稳定且几乎无中文 KTV 曲目）。 */
+    fun publicAudioSearchEnabled(): Boolean = ctx
+        ?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        ?.getBoolean(KEY_PUBLIC_AUDIO, false) == true
+
+    fun setPublicAudioSearchEnabled(enabled: Boolean) {
+        ctx?.getSharedPreferences(PREFS, Context.MODE_PRIVATE)?.edit()
+            ?.putBoolean(KEY_PUBLIC_AUDIO, enabled)?.apply()
     }
 
     /** 用户自配置的在线音频源（null 表示只用内置公开源）。 */
@@ -90,14 +121,20 @@ object CommunityMediaSources {
         return lrc
     }
 
+    /** 本机音乐库里可用的音频数量（用于设置界面显示）。 */
+    fun localAudioCount(): Int = runCatching { scanLocalAudio(force = false).size }.getOrDefault(0)
+
     /**
-     * 按歌名+歌手查找可在线播放的音频，优先级：用户自定义源 → Openverse → Internet Archive。
-     * 查到后自动附带 LRCLIB 同步歌词（若自定义源没带 lrc）。
+     * 按歌名+歌手查找可播放音频，优先级：本机音乐库 → 用户自定义在线音频源
+     * →（仅当手动开启）Openverse / Internet Archive。
+     * 查到后自动附带 LRCLIB 同步歌词（若来源没带 lrc）。
      */
     fun searchAudio(title: String?, artist: String?): AudioHit? {
         val t = title?.trim().orEmpty()
         if (t.isEmpty()) return null
         val a = artist?.trim().orEmpty()
+
+        findLocalAudio(t, a)?.let { return it }
 
         customAudioEndpoint()?.let { endpoint ->
             runCatching {
@@ -107,7 +144,9 @@ object CommunityMediaSources {
                 val audio = json.optString("audioUrl")
                     .ifEmpty { json.optString("url") }
                     .ifEmpty { json.optString("audio") }
-                if (audio.startsWith("http://", true) || audio.startsWith("https://", true)) {
+                if (audio.startsWith("http://", true) || audio.startsWith("https://", true) ||
+                    audio.startsWith("content://", true)
+                ) {
                     val lrc = json.optString("lrc").ifEmpty { json.optString("lyrics") }
                         .ifEmpty { fetchLyrics(t, a) }
                     return AudioHit(audio, "自定义在线音频源", lrc?.ifEmpty { null }, null)
@@ -115,9 +154,78 @@ object CommunityMediaSources {
             }.onFailure { DiagLog.add("AUDIO", "自定义音频源异常 ${it.javaClass.simpleName}: ${it.message}") }
         }
 
-        runCatching { searchOpenverse(t, a) }.getOrNull()?.let { return it }
-        runCatching { searchInternetArchive(t, a) }.getOrNull()?.let { return it }
+        if (publicAudioSearchEnabled()) {
+            runCatching { searchOpenverse(t, a) }.getOrNull()?.let { return it }
+            runCatching { searchInternetArchive(t, a) }.getOrNull()?.let { return it }
+        }
         return null
+    }
+
+    /**
+     * 扫描 Android 共享媒体库（MediaStore），按歌名/歌手匹配用户自己的音频文件。
+     * 30 秒内复用缓存，避免点歌时反复全表扫描；返回 content:// URI 可直接交给 VideoView/MediaPlayer。
+     */
+    private fun findLocalAudio(title: String, artist: String): AudioHit? {
+        val tracks = runCatching { scanLocalAudio(force = false) }.getOrDefault(emptyList())
+        if (tracks.isEmpty()) return null
+        var best: LocalTrack? = null
+        var bestScore = LOCAL_MATCH_SCORE
+        for (track in tracks) {
+            val score = scoreMatch(title, artist, track.title, track.artist)
+                .coerceAtLeast(scoreMatch(title, artist, track.name, ""))
+            if (score > bestScore) {
+                bestScore = score
+                best = track
+            }
+        }
+        val hit = best ?: return null
+        val lrc = fetchLyrics(title, artist)
+        DiagLog.add("AUDIO", "命中本机音频 标题=$title 匹配=${hit.title} / ${hit.artist} 得分=${bestScore}")
+        return AudioHit(
+            "content://media/external/audio/media/${hit.id}",
+            "本机音乐库",
+            lrc?.ifEmpty { null },
+            null,
+        )
+    }
+
+    private fun scanLocalAudio(force: Boolean): List<LocalTrack> {
+        val now = System.currentTimeMillis()
+        if (!force && now - localScanAt < 30_000L) return localHits
+        val resolver = ctx?.contentResolver ?: return emptyList()
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.DISPLAY_NAME,
+        )
+        val found = ArrayList<LocalTrack>()
+        runCatching {
+            resolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                "${MediaStore.Audio.Media.IS_MUSIC} != 0",
+                null,
+                null,
+            )?.use { cursor: Cursor ->
+                val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
+                val titleIdx = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                val artistIdx = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+                val nameIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                while (cursor.moveToNext()) {
+                    if (idIdx < 0) continue
+                    found += LocalTrack(
+                        id = cursor.getLong(idIdx),
+                        title = if (titleIdx >= 0) cursor.getString(titleIdx).orEmpty() else "",
+                        artist = if (artistIdx >= 0) cursor.getString(artistIdx).orEmpty() else "",
+                        name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else "",
+                    )
+                }
+            }
+        }.onFailure { DiagLog.add("AUDIO", "扫描本机音乐库失败 ${it.javaClass.simpleName}: ${it.message}") }
+        localHits = found
+        localScanAt = now
+        return found
     }
 
     /** Openverse（Creative Commons 开放音频索引，WordPress 社区维护，无需 Key）。 */

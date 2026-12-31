@@ -2068,25 +2068,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * MV 取址/下载失败后的公开社区音频兜底（限频 60s，避免失败队列反复打公开接口）。
-     * 内置 Openverse / Internet Archive 是 CC/公共领域音频，对中文流行曲命中率较低；
-     * 用户在「设置 → 歌曲源 → 在线音频源」填了自己的接口后，这里会自动命中并切音频+同步歌词。
+     * 音频兜底（限频 20s，避免失败队列反复查）：依次找本机音乐库 / 自定义音频源 /
+     * 已开启时的公开社区源，命中即播放音频 + LRCLIB 同步歌词。
+     * @return true 表示本次获准尝试（调用方可暂不跳下一首，等待异步结果）
      */
-    private fun autoTryCommunityAudio(song: Song, error: String) {
+    private fun autoTryCommunityAudio(song: Song, error: String): Boolean {
         val now = System.currentTimeMillis()
-        if (now - lastAudioFallbackAt < 60_000L) return
+        if (now - lastAudioFallbackAt < 20_000L) return false
         lastAudioFallbackAt = now
-        DiagLog.add("AUDIO", "MV失败($error)，尝试公开社区音频兜底 标题=${song.title}")
+        DiagLog.add("AUDIO", "MV失败($error)，尝试音频兜底 标题=${song.title}")
+        val expectedGeneration = playbackGeneration
         io.execute {
             val hit = runCatching { CommunityMediaSources.searchAudio(song.title, song.singer) }.getOrNull()
             main.post {
+                if (isFinishing || isDestroyed || expectedGeneration != playbackGeneration) return@post
                 if (hit == null) {
-                    DiagLog.add("AUDIO", "未找到匹配的公开在线音频 标题=${song.title}")
-                } else if (!isFinishing && !isDestroyed) {
+                    DiagLog.add("AUDIO", "未找到可用音频（本机音乐库/自定义音频源） 标题=${song.title}")
+                    toast("暂无可用音频：可把歌曲放进平板音乐目录，或在歌曲源里设置在线音频源")
+                } else {
                     playOnlineAudio(song, hit)
                 }
             }
         }
+        return true
     }
 
     /** 用公开在线音频 URL + 同步 LRC 播放（复用 VideoView 的音频播放与进度/歌词 ticker）。 */
@@ -5668,7 +5672,28 @@ class MainActivity : AppCompatActivity() {
                 }
                 toast("加载中: " + song.title + "...")
                 showDownloadProgressFor(song)
-                startDownloadAndPlay(song)
+                if (CommunityMediaSources.audioFirstEnabled()) {
+                    val expectedGeneration = playbackGeneration
+                    io.execute {
+                        val hit = runCatching {
+                            CommunityMediaSources.searchAudio(song.title, song.singer)
+                        }.getOrNull()
+                        main.post {
+                            if (isFinishing || isDestroyed ||
+                                expectedGeneration != playbackGeneration ||
+                                currentSong?.equals(song) != true
+                            ) return@post
+                            if (hit != null) {
+                                playOnlineAudio(song, hit)
+                            } else {
+                                DiagLog.add("AUDIO", "未命中本机/自定义音频，回退 MV 下载 标题=${song.title}")
+                                startDownloadAndPlay(song)
+                            }
+                        }
+                    }
+                } else {
+                    startDownloadAndPlay(song)
+                }
             }
         } catch (e: Exception) {
             toast("播放失败：" + e.message)
@@ -5907,8 +5932,10 @@ class MainActivity : AppCompatActivity() {
             }
         }
         fun renderAudioRow(view: TextView) {
+            val mode = if (CommunityMediaSources.audioFirstEnabled()) "音频优先" else "视频优先"
             val ep = CommunityMediaSources.customAudioEndpoint()
-            view.text = "在线音频源：" + (if (ep == null) "仅内置公开源（点击设置自定义）" else "$ep · 点击修改/清除")
+            view.text = "音频+歌词：$mode · 本机音乐 ${CommunityMediaSources.localAudioCount()} 首" +
+                (if (ep == null) "" else " · 在线源已配置") + " · 点击设置"
         }
         val audioRow = TextView(this).apply {
             textSize = 13f
@@ -5918,7 +5945,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             isClickable = true
             TvFocusStyler.installAction(this)
-            setOnClickListener { promptAudioSource { refreshFn?.invoke() } }
+            setOnClickListener { showAudioSettingsDialog { refreshFn?.invoke() } }
         }
         val listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -6070,10 +6097,77 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 配置在线音频兜底接口（留空则只用内置公开源：LRCLIB 歌词 + Openverse / Internet Archive）。 */
+    /** 音频 + 歌词兜底总设置：本机音乐库优先、自定义在线音频源、公开 CC 源开关。 */
+    private fun showAudioSettingsDialog(onDone: () -> Unit) {
+        val ep = CommunityMediaSources.customAudioEndpoint()
+        val items = arrayOf(
+            "音频优先（有匹配音频就跳过视频下载）：" +
+                (if (CommunityMediaSources.audioFirstEnabled()) "开" else "关"),
+            "自定义在线音频源：" + (ep ?: "未设置"),
+            "公开社区音频搜索(Openverse/IA)：" +
+                (if (CommunityMediaSources.publicAudioSearchEnabled()) "开" else "关"),
+            "本机音乐库：${CommunityMediaSources.localAudioCount()} 首可用",
+            "立即用音频 + 歌词播放当前歌曲",
+            "怎么让音频兜底生效？",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("音频 + 歌词兜底")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        val next = !CommunityMediaSources.audioFirstEnabled()
+                        CommunityMediaSources.setAudioFirstEnabled(next)
+                        DiagLog.add("AUDIO", "音频优先=$next")
+                        toast(if (next) "已开启音频优先：命中本机/自定义音频时不再下载视频" else "已切回视频优先")
+                        onDone()
+                    }
+                    1 -> promptAudioSource(onDone)
+                    2 -> {
+                        val next = !CommunityMediaSources.publicAudioSearchEnabled()
+                        CommunityMediaSources.setPublicAudioSearchEnabled(next)
+                        DiagLog.add("AUDIO", "公开社区音频搜索=$next")
+                        toast(if (next) "已开启公开源搜索（不稳定，可能白等数秒）" else "已关闭公开源搜索")
+                        onDone()
+                    }
+                    3 -> toast("把 mp3/m4a/flac 等文件放进平板音乐目录，系统媒体库扫描后即可按歌名/歌手自动匹配")
+                    4 -> {
+                        val target = currentSong
+                        if (target == null) {
+                            toast("请先点一首歌")
+                        } else {
+                            io.execute {
+                                val hit = runCatching {
+                                    CommunityMediaSources.searchAudio(target.title, target.singer)
+                                }.getOrNull()
+                                main.post {
+                                    if (hit == null) toast("未找到匹配音频：可放本地音乐或设置在线音频源")
+                                    else playOnlineAudio(target, hit)
+                                }
+                            }
+                        }
+                    }
+                    5 -> AlertDialog.Builder(this)
+                        .setTitle("音频兜底说明")
+                        .setMessage(
+                            "歌词：内置 LRCLIB 开源社区同步歌词库（已实测中文歌可用），自动匹配。\n\n" +
+                                "音频：开源社区没有中文 KTV 金曲的合法音频库，因此默认从两个真实可用的来源取：\n" +
+                                "1) 平板本机音乐库（把有权限的 mp3/m4a/flac 放进 Music 目录，按歌名/歌手匹配）；\n" +
+                                "2) 自建或自己有权限的在线音频接口（Navidrome/家庭音乐库等）。\n\n" +
+                                "命中音频后直接播放音频 + 同步歌词，不再下载视频；未命中才回退 MV 视频下载。",
+                        )
+                        .setPositiveButton("知道了", null)
+                        .create().showForTv()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .create()
+            .showForTv()
+    }
+
+    /** 配置自有在线音频接口（留空则只用本机音乐库 + LRCLIB 歌词）。 */
     private fun promptAudioSource(onDone: () -> Unit) {
         val input = EditText(this).apply {
-            hint = "留空=仅内置公开源，或 http://host/audio"
+            hint = "留空=仅本机音乐库，或 http://host/audio"
             setText(CommunityMediaSources.customAudioEndpoint())
             setSingleLine(true)
             setTextColor(Color.WHITE)
@@ -6084,7 +6178,7 @@ class MainActivity : AppCompatActivity() {
             .setMessage(
                 "接口约定：GET <地址>?title=歌名&artist=歌手\n" +
                     "返回 {\"audioUrl\":\"https://...\",\"lrc\":\"[00:12.3]...\"}\n" +
-                    "留空保存即只使用内置公开源。歌词默认从 LRCLIB 公开库自动匹配。",
+                    "留空保存即只使用本机音乐库。歌词默认从 LRCLIB 公开库自动匹配。",
             )
             .setView(input)
             .setNegativeButton("取消", null)
@@ -6095,8 +6189,8 @@ class MainActivity : AppCompatActivity() {
                     return@setPositiveButton
                 }
                 CommunityMediaSources.setCustomAudioEndpoint(raw.ifEmpty { null })
-                DiagLog.add("AUDIO", "在线音频源=" + (raw.ifEmpty { "仅内置公开源" }))
-                toast(if (raw.isEmpty()) "已清除，仅用内置公开源" else "已设置在线音频源")
+                DiagLog.add("AUDIO", "在线音频源=" + (raw.ifEmpty { "未设置" }))
+                toast(if (raw.isEmpty()) "已清除，仅用本机音乐库" else "已设置在线音频源")
                 onDone()
             }
             .create()
@@ -6259,7 +6353,10 @@ class MainActivity : AppCompatActivity() {
                 }, 700L * retry)
             } else {
                 songRetryCount = 0
-                main.post(Runnable { this.playNext() })
+                val tryAudio = song != null && !audioFallbackMode &&
+                    CommunityMediaSources.audioFirstEnabled() &&
+                    autoTryCommunityAudio(song, "播放失败 what=$what extra=$extra")
+                if (!tryAudio) main.post(Runnable { this.playNext() })
             }
             true
         })
