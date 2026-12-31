@@ -249,6 +249,8 @@ class KtvJsBridge(context: Context) {
         DiagLog.add("JS", "getSongUrl 下发 musicno=$musicNo resolution=$resolution")
         val requestId = UUID.randomUUID().toString()
         callbacks[requestId] = callback
+        // 当前生效的歌曲源池（用户在设置页改过就用用户的，否则内置默认池）。
+        val hostsJson = org.json.JSONArray(SongSourceConfig.hosts()).toString()
         val script = """
             (function() {
               var requestId = ${JSONObject.quote(requestId)};
@@ -268,7 +270,7 @@ class KtvJsBridge(context: Context) {
                     window.KtvApiConfig.VER = '2.0';
                     window.KtvApiConfig.VN = '4.1.3.03281430';
                   }
-                  window.api = new window.KtvApi({mac: ${JSONObject.quote(DEVICE_MAC)}, sn: ${JSONObject.quote(DEVICE_SN)}, maxDeviceRetries: 0, debug: true});
+                  window.api = new window.KtvApi({mac: ${JSONObject.quote(DEVICE_MAC)}, sn: ${JSONObject.quote(DEVICE_SN)}, hosts: $hostsJson, maxDeviceRetries: 0, debug: true});
                   var _regen = window.api.regenerateDevice;
                   window.api.regenerateDevice = function() {
                     _regen.call(window.api);
@@ -322,7 +324,7 @@ class KtvJsBridge(context: Context) {
         runCatching {
             file.isFile && file.length() in 1_001..500_000 &&
                 file.readText(Charsets.UTF_8).let {
-                    it.contains("KtvApi") && it.contains("KTV_BRIDGE_API: 9")
+                    it.contains("KtvApi") && it.contains("KTV_BRIDGE_API: 10")
                 }
         }.getOrDefault(false)
 
@@ -348,7 +350,7 @@ class KtvJsBridge(context: Context) {
                     val script = String(bytes, StandardCharsets.UTF_8)
                     require(
                         script.length > 1000 && script.contains("KtvApi") &&
-                            script.contains("KTV_BRIDGE_API: 9"),
+                            script.contains("KTV_BRIDGE_API: 10"),
                     ) { "Invalid or incompatible JS file" }
                     tempFile.writeText(script, Charsets.UTF_8)
                     if (!tempFile.renameTo(cacheFile)) {

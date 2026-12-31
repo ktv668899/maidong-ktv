@@ -8,6 +8,8 @@ import java.util.concurrent.ConcurrentHashMap
 object SongFileValidator {
     const val MIN_VALID_FILE_SIZE = 6L * 1024L * 1024L
     const val MIN_SONG_DURATION_MS = 60_000L
+    /** 源站「版本停用公告」视频的精确大小（2026-12 实测：所有歌号返回同一文件 18,248,220 字节）。 */
+    const val ANNOUNCEMENT_FILE_SIZE = 18_248_220L
     private const val TS_PACKET_SIZE = 188
     private const val PROBE_PACKET_COUNT = 24_000 // about 4.3 MiB at each end
     private const val PTS_WRAP = 1L shl 33
@@ -40,6 +42,10 @@ object SongFileValidator {
         file.extension.equals("ts", true) || file.extension.equals("ls", true)
 
     private fun inspectUncached(file: File, requireTransportStream: Boolean): Result {
+        // 公告视频能通过大小/时长校验(18MB / 216s)，必须按精确大小单独拒绝。
+        if (file.length() == ANNOUNCEMENT_FILE_SIZE) {
+            return Result(false, reason = "announcement video (version discontinued)")
+        }
         if (file.length() < MIN_VALID_FILE_SIZE) {
             return Result(false, reason = "file too small: ${file.length()}")
         }

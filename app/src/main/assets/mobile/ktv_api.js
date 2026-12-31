@@ -16,7 +16,7 @@
 (function(global) {
   'use strict';
 
-  // KTV_BRIDGE_API: 9 (Android 缓存校验标记，请勿删除)
+  // KTV_BRIDGE_API: 10 (Android 缓存校验标记，请勿删除)
 
   // ─── 配置 ──────────────────────────────────────────
   var CONFIG = {
@@ -25,12 +25,19 @@
     SDK_KEY: '19042303a8374f67ae3fe1e25c97936f',
     VN:      '4.100.5.11121504',
     VER:     '4',
-    // 歌曲源(运行时按可用性自动排序, 解析失败的源沉底)。
-    // ⚠️ zk.ktv1.top:6677 的 do.php 可能整段不可用(实测 15s 后回 code=500「上游请求失败」,
-    // 超过 8s 超时), 必须保留备用源 mm.kk456.top(与原生兜底 SongUrlResolver 同一份清单)。
+    // 歌曲源池(运行时按可用性自动排序: 成功源置顶、失败源沉底)。
+    // 2026-12-31 实测: e.ac19.cn 返回真歌(txog.ktvsky.com/.../<musicno>.ts);
+    // mm.kk456.top 把任何歌都换成「版本停用公告」文件(wb66.cn, 18,248,220 字节);
+    // zk.ktv1.top:6677 的 do.php 超时/500; w.w345.my 只剩 HTML 跳转; desktok.top 404。
+    // 失效源留作后备即可 —— 取址结果会过 isTrustedSongUrl 校验, 公告地址会被拒并自动换源。
+    // 用户可在 App「设置 → 歌曲源」里覆盖本列表(桥会把 hosts 传进 new KtvApi)。
     HOSTS:   [
-      'http://mm.kk456.top',
+      'http://e.ac19.cn',
+      'http://w345.my',
+      'http://desktok.top',
       'http://zk.ktv1.top:6677',
+      'http://w.w345.my',
+      'http://mm.kk456.top',
     ],
     MWS:     'https://mws.cherryonline.cn',
     RSA_PUBKEY: 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAucL0oFErd7REM6TSNa3EZdN1YaOs4J1eCybLPyoQ9ru3q1HU67agC9FzhrCG/RvAQUya5iPmQ8Caed05vqcCVcyJChmkSOGQ7DVShe2rGuTMNlpoRV6UzfcraaVS++7m2K/+kSZJ8OAhhhVuqPruMjsFYpdtstAwvyZT28b+eENwzpp9UHqsooZc7FZ0H8kTbs6XMkw4nIWo+4HoPAhNLEY+xdHvwY6drF/3WDTvsaoMrs73TVQCEEHzZNIz2H/is9VLMnIyOfnfcJi9br78Fj2xHzxu3sAySBOTVLmUMxqYh/g1ox5OXGcW93HJkQLkBi42tFAEkWYlYyl93+jbbQIDAQAB'
@@ -131,6 +138,25 @@
     var start = body.indexOf('{');
     if (start < 0) throw new Error('JSON object not found');
     return JSON.parse(body.slice(start));
+  }
+
+  // 「版本停用公告」域名(2026-12 起源站对旧版本下发的公告视频落在这些域名下)。
+  // 真歌 URL 的文件名恒为 <musicno>.ts; 公告/demo 对任何歌号都返回同一个文件(如 10188555.ts),
+  // 两条任一不合即拒绝, 由调用方换下一个源(绝不把公告当成功源置顶)。
+  var ANNOUNCE_HOSTS = ['wb66.cn', 'ai679.cn', 'ac16.vip'];
+  function isTrustedSongUrl(url, musicno) {
+    try {
+      var m = /^https?:\/\/([^\/?#]+)([^?#]*)/i.exec(String(url || ''));
+      if (!m) return false;
+      var host = m[1].toLowerCase().replace(/:\d+$/, '');
+      for (var i = 0; i < ANNOUNCE_HOSTS.length; i++) {
+        var b = ANNOUNCE_HOSTS[i];
+        if (host === b || host.slice(-(b.length + 1)) === '.' + b) return false;
+      }
+      var path = m[2] || '';
+      var name = path.substring(path.lastIndexOf('/') + 1);
+      return name === (musicno + '.ts') || name === (musicno + '.ls') || name === (musicno + '.mp4');
+    } catch (e) { return false; }
   }
 
   // 任务3: 点歌结果上报(成功/失败 + 实际命中的源) → Android 侧写入远程日志。
@@ -369,6 +395,12 @@
         }).then(function(data) {
           if (data && data.code === 200) {
             var songUrl = data.data || '';
+            if (songUrl && /^https?:\/\//i.test(songUrl) && !isTrustedSongUrl(songUrl, musicno)) {
+              // 公告/demo/错号地址: 不是所点歌曲, 按失败处理并换下一源。
+              state.hostDetail = 'rejected non-song url';
+              self._log('Rejected non-song url for ' + musicno + ' via ' + host + ': ' + songUrl);
+              return attemptLs(host, token, lsi + 1, state);
+            }
             if (songUrl && /^https?:\/\//i.test(songUrl)) {
               self._log('URL OK: ' + musicno + ' ls=' + ls + ' via ' + host);
               self.promoteSource(host);

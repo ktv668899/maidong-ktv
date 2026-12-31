@@ -84,6 +84,27 @@ object SongOkDownloadManager {
         return 0
     }
 
+    /**
+     * 清理历史上被「版本停用公告」污染的缓存：只删大小恰好等于
+     * [SongFileValidator.ANNOUNCEMENT_FILE_SIZE] 的文件（精确命中，不会误删真歌）。
+     * @return 删除的文件数
+     */
+    @JvmStatic
+    fun purgeAnnouncementFiles(): Int {
+        val dir = File("${MuseDatabase.VIDEO_ROOT}/${MuseDatabase.CLOUD_SONG_DIR}")
+        val files = dir.listFiles().orEmpty().filter { it.isFile && it.length() == SongFileValidator.ANNOUNCEMENT_FILE_SIZE }
+        var removed = 0
+        for (file in files) {
+            if (runCatching { file.delete() }.getOrDefault(false)) {
+                removed++
+                SongFileValidator.forget(file)
+                Log.i(TAG, "removed announcement cache file: ${file.name} (${file.length()} bytes)")
+            }
+        }
+        if (removed > 0) DiagLog.add("DL", "清理停用公告缓存 $removed 个")
+        return removed
+    }
+
     @JvmStatic
     fun isDownloading(song: Song): Boolean {
         val key = songKey(song)
@@ -314,6 +335,20 @@ object SongOkDownloadManager {
         val key = songKey(song)
         try {
             var downloadedFile = task.file ?: partial
+            if (downloadedFile.exists() && downloadedFile.length() == SongFileValidator.ANNOUNCEMENT_FILE_SIZE) {
+                // 源站对旧版本下发的「版本停用公告」视频：精确大小命中，直接拒绝并换源。
+                clearBrokenDownload(task, target)
+                pending.remove(key)
+                progress.remove(key)
+                val srcHost = SongApiClient.lastSongSourceHost()
+                if (srcHost.isNotBlank()) SongUrlResolver.demoteHost(srcHost)
+                DiagLog.add("DL", "命中版本停用公告 size=${downloadedFile.length()} src=$srcHost")
+                callback?.onDownloadFailed(
+                    song,
+                    "歌曲源返回的是「版本停用公告」视频（当前版本已停用），已拦截；请更换歌曲源或获取最新版",
+                )
+                return
+            }
             if (!downloadedFile.exists() || downloadedFile.length() < MIN_VALID_FILE_SIZE) {
                 val size = downloadedFile.takeIf(File::exists)?.length() ?: 0L
                 DiagLog.add("DL", "文件过小 size=$size attempt=$attempt")

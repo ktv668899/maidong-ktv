@@ -39,21 +39,30 @@ object SongUrlResolver {
     private const val VN = "4.1.3.03281430"
     private const val TIMEOUT_MS = 8_000
 
-    // mm.kk456.top 放首位：其余几个源实测已不可用（w.w345.my 返回 HTML 跳转、
-    // desktok.top 404、zk 系 do.php 超时/500），先试可用源少等几秒。
-    private val DEFAULT_HOSTS = listOf(
-        "http://mm.kk456.top",
-        "http://zk.ktv1.top:6677",
-        "http://w.w345.my",
-        "http://desktok.top",
-        "http://w.w345.my:66",
-        "http://z.w345.my",
-        "http://b.sktv.top",
-        "http://w345.my",
-    )
+    /**
+     * 运行时源优先级（与 JS 一样：解析失败的源沉到队尾）。
+     * 初始顺序来自 [SongSourceConfig.hosts]（用户在「设置 → 歌曲源」里可改，未改则用内置默认池）；
+     * 配置变化（[SongSourceConfig.version] 递增）时自动重置。
+     */
+    private val hostOrder: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    @Volatile private var hostOrderVersion: Int = -1
 
-    /** 运行时源优先级（与 JS 一样：解析失败的源沉到队尾）。 */
-    private val hostOrder: MutableList<String> = Collections.synchronizedList(DEFAULT_HOSTS.toMutableList())
+    /** 配置变化后重置源顺序（设置页保存/重置/添加源后调用；内部也会按 version 自动检测）。 */
+    fun refreshHosts() {
+        synchronized(hostOrder) {
+            hostOrder.clear()
+            hostOrder.addAll(SongSourceConfig.hosts())
+            hostOrderVersion = SongSourceConfig.version
+        }
+    }
+
+    private fun snapshotHosts(): List<String> {
+        if (hostOrderVersion != SongSourceConfig.version) refreshHosts()
+        synchronized(hostOrder) {
+            if (hostOrder.isEmpty()) hostOrder.addAll(SongSourceConfig.hosts())
+            return hostOrder.toList()
+        }
+    }
 
     @Volatile private var fetch: ((String) -> String?)? = null
 
@@ -75,7 +84,13 @@ object SongUrlResolver {
      */
     fun install(fetch: (String) -> String?) {
         this.fetch = fetch
-        Log.i(TAG, "native song url resolver installed (${DEFAULT_HOSTS.size} hosts)")
+        refreshHosts()
+        Log.i(TAG, "native song url resolver installed (${snapshotHosts().size} hosts)")
+    }
+
+    /** 下载阶段发现该源返回的是公告/失效文件时把它沉底（下次取址自动换源）。 */
+    fun demoteHost(host: String) {
+        if (host.isNotBlank()) demote(host)
     }
 
     private fun demote(host: String) {
@@ -107,7 +122,7 @@ object SongUrlResolver {
         }
         val mac = runCatching { DeviceMac.effective() }.getOrDefault(sn)
         val startedAt = System.currentTimeMillis()
-        val hosts = synchronized(hostOrder) { hostOrder.toList() }
+        val hosts = snapshotHosts()
         MiliLog.info("NATIVE-SONG 开始 编号=$musicno 源数=${hosts.size}")
         var lastDetail = "no-source"
 
@@ -127,20 +142,29 @@ object SongUrlResolver {
                     null
                 }
             if (!url.isNullOrEmpty()) {
-                promote(host)
-                lastHost = host
-                val elapsed = System.currentTimeMillis() - startedAt
+                if (isTrustedSongUrl(url, musicno)) {
+                    promote(host)
+                    lastHost = host
+                    val elapsed = System.currentTimeMillis() - startedAt
+                    val urlHost = runCatching { java.net.URI(url).host }.getOrNull() ?: "?"
+                    MiliLog.info(
+                        "NATIVE-SONG 取址成功 编号=$musicno 源=$host urlHost=$urlHost " +
+                            "第${index + 1}个源 用时=${elapsed}ms",
+                    )
+                    return url
+                }
+                // 「版本停用公告」/demo/错号地址：不是所点歌曲。按失败处理、沉底、换下一源，
+                // 绝不能把它当成功源置顶（否则公告视频会被下载播放并缓存）。
                 val urlHost = runCatching { java.net.URI(url).host }.getOrNull() ?: "?"
-                MiliLog.info(
-                    "NATIVE-SONG 取址成功 编号=$musicno 源=$host urlHost=$urlHost " +
-                        "第${index + 1}个源 用时=${elapsed}ms",
+                MiliLog.warn(
+                    "NATIVE-SONG 拒绝非歌曲地址 编号=$musicno 源=$host urlHost=$urlHost " +
+                        "原因=${rejectReason(url, musicno)}",
                 )
-                return url
+                lastDetail = "announcement-or-mismatch"
+                demote(host)
+                continue
             }
-            lastDetail = when {
-                url.isNullOrEmpty() -> "no-url"
-                else -> "demo-or-mismatch"
-            }
+            lastDetail = "no-url"
             demote(host)
         }
 
@@ -155,30 +179,57 @@ object SongUrlResolver {
      * 用于判断是源站不可用还是本机网络被风控。
      */
     fun probe(musicno: String, resolution: String = "720"): String {
-        val channel = fetch ?: return "原生取址通道未安装"
-        val mac = runCatching { DeviceMac.effective() }.getOrDefault(sn)
         val sb = StringBuilder()
-        for (host in DEFAULT_HOSTS) {
-            val started = System.currentTimeMillis()
-            val line = runCatching {
-                val token = fetchToken(channel, host, mac)
-                if (token.isNullOrEmpty()) {
-                    "i.php 失败 (${System.currentTimeMillis() - started}ms)"
-                } else {
-                    val t1 = System.currentTimeMillis()
-                    val url = fetchSongUrl(channel, host, mac, musicno, token, resolution, false)
-                    if (url.isNullOrEmpty()) {
-                        "i.php OK / do.php 失败 (${System.currentTimeMillis() - t1}ms)"
-                    } else {
-                        "成功 urlHost=${runCatching { java.net.URI(url).host }.getOrNull()} " +
-                            "(${System.currentTimeMillis() - t1}ms) $url"
-                    }
-                }
-            }.getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
-            sb.append(host).append(" -> ").append(line).append('\n')
+        for (host in snapshotHosts()) {
+            sb.append(host).append(" -> ").append(probeHost(host, musicno, resolution)).append('\n')
         }
         return sb.toString().trimEnd()
     }
+
+    /** 单源检测：跑一遍 i.php → do.php，返回一行结果（含真歌/公告/失败判定）。 */
+    fun probeHost(host: String, musicno: String, resolution: String = "720"): String {
+        val channel = fetch ?: return "原生取址通道未安装"
+        val mac = runCatching { DeviceMac.effective() }.getOrDefault(sn)
+        val started = System.currentTimeMillis()
+        return runCatching {
+            val token = fetchToken(channel, host, mac)
+            if (token.isNullOrEmpty()) {
+                "i.php 失败 (${System.currentTimeMillis() - started}ms)"
+            } else {
+                val t1 = System.currentTimeMillis()
+                val url = fetchSongUrl(channel, host, mac, musicno, token, resolution, false)
+                val elapsed = System.currentTimeMillis() - t1
+                when {
+                    url.isNullOrEmpty() -> "i.php OK / do.php 失败 (${elapsed}ms)"
+                    isTrustedSongUrl(url, musicno) ->
+                        "真歌 urlHost=${runCatching { java.net.URI(url).host }.getOrNull()} (${elapsed}ms)"
+                    else -> "拒绝(${rejectReason(url, musicno)}) urlHost=${runCatching { java.net.URI(url).host }.getOrNull()} (${elapsed}ms)"
+                }
+            }
+        }.getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
+    }
+
+    /**
+     * 取址结果校验：真歌 URL 的文件名恒为 `<musicno>.ts`（兼容 .ls/.mp4），
+     * 且不得落在「版本停用公告」域名（wb66.cn / ai679.cn / ac16.vip）下。
+     * 公告/demo 地址对任何歌号都返回同一个文件（如 10188555.ts），两条任一不合即拒绝。
+     */
+    fun isTrustedSongUrl(url: String, musicno: String): Boolean {
+        if (url.isBlank() || musicno.isBlank()) return false
+        if (SongSourceConfig.isAnnounceHost(url)) return false
+        val name = urlFileName(url) ?: return false
+        return name == "$musicno.ts" || name == "$musicno.ls" || name == "$musicno.mp4"
+    }
+
+    private fun rejectReason(url: String, musicno: String): String = when {
+        SongSourceConfig.isAnnounceHost(url) -> "announcement-host"
+        else -> "filename-mismatch(${urlFileName(url) ?: "?"}!= $musicno.ts)"
+    }
+
+    private fun urlFileName(url: String): String? = runCatching {
+        val path = java.net.URI(url).path ?: return null
+        path.substringAfterLast('/').takeIf { it.isNotEmpty() }
+    }.getOrNull()
 
     // ─── 协议实现 ───────────────────────────────────────
 

@@ -23,6 +23,9 @@ object SongApiClient {
     @JvmStatic
     fun init(context: Context) {
         if (bridge != null) return
+        // 歌曲源池（用户可在「设置 → 歌曲源」里切换/添加）必须先初始化，
+        // 原生兜底与 JS 桥都从 SongSourceConfig.hosts() 取源。
+        SongSourceConfig.init(context)
         bridge = KtvJsBridge(context)
         // 原生兜底取址通道：复用桥的「干净请求」裸 Socket（与 JS 同一条路，风控表现一致），
         // 但**不依赖 WebView 是否可用** —— 老盒子上 WebView 不可用时唯一能取到地址的路径。

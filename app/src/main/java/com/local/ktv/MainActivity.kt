@@ -554,6 +554,8 @@ class MainActivity : AppCompatActivity() {
         }
         // Keep initialization on the loading state until the external catalog is ready.
         SongApiClient.init(this)  // 主线程初始化 JS Bridge
+        // 清理历史上被源站「版本停用公告」污染的缓存文件（按精确大小识别，不误删真歌）。
+        io.execute { runCatching { SongOkDownloadManager.purgeAnnouncementFiles() } }
         initializeDatabase()
         startRemoteServer()
         updateMobileQrOverlay()
@@ -5683,6 +5685,158 @@ class MainActivity : AppCompatActivity() {
         if (downloadProgressContainer != null) downloadProgressContainer!!.setVisibility(View.GONE)
     }
 
+    /** 源池变更后立即生效：原生兜底重置源顺序，JS 桥清会话（下次取址按新源池重建）。 */
+    private fun applySourceChange() {
+        SongUrlResolver.refreshHosts()
+        SongApiClient.clearTokenCache()
+    }
+
+    /**
+     * 歌曲源管理：查看当前源池、逐源检测、添加/删除自定义源、恢复默认。
+     * 保存到 [SongSourceConfig]（SharedPreferences），原生兜底与 JS 桥都读它。
+     */
+    private fun showSourceManagerDialog() {
+        if (isFinishing || isDestroyed) return
+        val musicno = currentSong?.let { extractTid(it) }?.takeIf { it.isNotBlank() } ?: "7678785"
+        val header = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.rgb(185, 185, 205))
+            setPadding(dp(12), dp(10), dp(12), dp(6))
+        }
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), 0, dp(4), dp(8))
+        }
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(header, LinearLayout.LayoutParams(-1, -2))
+            addView(listBox, LinearLayout.LayoutParams(-1, -2))
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(24, 17, 45))
+            addView(inner)
+        }
+        lateinit var dialog: AlertDialog
+
+        fun smallButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            setBackgroundResource(R.drawable.bg_btn_glass)
+            isClickable = true
+            setOnClickListener { onClick() }
+            TvFocusStyler.installAction(this)
+        }
+
+        fun refresh() {
+            listBox.removeAllViews()
+            val hosts = SongSourceConfig.hosts()
+            header.text = (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +
+                "（${hosts.size} 个），检测歌曲编号 $musicno；真歌地址须为 <编号>.ts，公告/demo 地址会被自动拒绝并换源。"
+            hosts.forEachIndexed { index, host ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), dp(6), dp(8), dp(2))
+                }
+                val name = TextView(this).apply {
+                    text = "${index + 1}. $host"
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    setTextIsSelectable(true)
+                }
+                row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(smallButton("检测") {
+                    name.text = "${index + 1}. $host  …检测中"
+                    io.execute {
+                        val r = runCatching { SongUrlResolver.probeHost(host, musicno) }
+                            .getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
+                        DiagLog.add("PROBE", "$host -> $r")
+                        main.post {
+                            if (dialog.isShowing) name.text = "${index + 1}. $host\n    $r"
+                        }
+                    }
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+                row.addView(smallButton("删除") {
+                    SongSourceConfig.save(hosts.filterNot { it == host })
+                    applySourceChange()
+                    refresh()
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+                listBox.addView(row, LinearLayout.LayoutParams(-1, -2))
+            }
+            val actions = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(10), dp(8), dp(4))
+            }
+            actions.addView(smallButton("添加源") { promptAddSource { refresh() } }, LinearLayout.LayoutParams(-2, -2))
+            actions.addView(smallButton("全部检测") {
+                header.text = "正在依次检测 ${hosts.size} 个源（编号 $musicno）…"
+                io.execute {
+                    val report = runCatching { SongUrlResolver.probe(musicno) }
+                        .getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
+                    DiagLog.add("PROBE", "源池检测 编号=$musicno | $report")
+                    main.post {
+                        if (dialog.isShowing) header.text = "检测结果（编号 $musicno）：\n$report"
+                    }
+                }
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+            actions.addView(smallButton("恢复默认") {
+                SongSourceConfig.reset()
+                applySourceChange()
+                refresh()
+                toast("已恢复内置默认源池")
+            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+            listBox.addView(actions, LinearLayout.LayoutParams(-1, -2))
+        }
+
+        dialog = AlertDialog.Builder(this)
+            .setTitle("歌曲源")
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .create()
+        refresh()
+        dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) {
+            fitDialogToScreen(dialog, scroll, scroll, preferredWidthDp = 640, widthRatio = 0.9f)
+        }
+    }
+
+    /** 手动输入一个源地址并添加到源池最前面。 */
+    private fun promptAddSource(onDone: () -> Unit) {
+        val input = EditText(this).apply {
+            hint = "如 e.ac19.cn 或 http://host:6677"
+            setSingleLine(true)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.rgb(150, 150, 170))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("添加歌曲源")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("添加") { _, _ ->
+                val raw = input.text?.toString()
+                val normalized = SongSourceConfig.normalize(raw)
+                if (normalized == null) {
+                    toast("地址格式不对：${raw.orEmpty()}")
+                    return@setPositiveButton
+                }
+                val hosts = SongSourceConfig.hosts()
+                if (hosts.contains(normalized)) {
+                    toast("已存在：$normalized")
+                    return@setPositiveButton
+                }
+                SongSourceConfig.save(listOf(normalized) + hosts)
+                applySourceChange()
+                DiagLog.add("SRC", "手动添加源 $normalized")
+                toast("已添加：$normalized")
+                onDone()
+            }
+            .create()
+            .showForTv()
+    }
+
     /**
      * 下载失败诊断弹窗：把最近的点歌取址 / 下载日志直接显示出来（可滚动、可选中），
      * 方便用户截图反馈；「重新自检」会再对每个歌曲源跑一遍 i.php → do.php。
@@ -9385,6 +9539,12 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(R.drawable.ott_ic_data_setting, "数据设置", "数据库、歌曲下载、歌曲文件相关设置") { showSettingsSection(1) },
             SettingsEntry(R.drawable.ott_ic_play, "播放设置", "播放器、视频窗口相关设置") { showSettingsSection(2) },
             SettingsEntry(R.drawable.ott_ic_sound, "声音设置") { showSoundSettingsDialog() },
+            SettingsEntry(
+                R.drawable.ott_ic_wifi_setting,
+                "歌曲源",
+                "点歌取址的接口源（可切换/添加/检测，源站失效时在这里换）",
+                "管理",
+            ) { showSourceManagerDialog() },
             SettingsEntry(
                 R.drawable.ott_ic_data_upgrade,
                 "应用更新",
