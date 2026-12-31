@@ -292,6 +292,10 @@ class MainActivity : AppCompatActivity() {
     var currentSong: Song? = null
     /** 最近一次下载失败的歌：源站 403 恢复提示里「重试取址」直接重下这一首。 */
     @Volatile private var lastFailedDownloadSong: Song? = null
+    /** 是否处于「公开在线音频 + 同步歌词」兜底播放模式。 */
+    @Volatile private var audioFallbackMode = false
+    /** 自动尝试在线音频兜底的最小间隔，避免所有歌连续失败时反复请求公开接口。 */
+    @Volatile private var lastAudioFallbackAt = 0L
         private set
     private var currentVocalPath = ""
     private var lyricCurrent: TextView? = null
@@ -570,6 +574,7 @@ class MainActivity : AppCompatActivity() {
         }
         // Keep initialization on the loading state until the external catalog is ready.
         SongApiClient.init(this)  // 主线程初始化 JS Bridge
+        CommunityMediaSources.init(this)
         // 清理历史上被源站「版本停用公告」污染的缓存文件（按精确大小识别，不误删真歌）。
         io.execute { runCatching { SongOkDownloadManager.purgeAnnouncementFiles() } }
         initializeDatabase()
@@ -2060,6 +2065,58 @@ class MainActivity : AppCompatActivity() {
             if (currentPage == sourcePage) restoreFocusBookmark(sourceFocus, sourceView)
         }
         return this
+    }
+
+    /**
+     * MV 取址/下载失败后的公开社区音频兜底（限频 60s，避免失败队列反复打公开接口）。
+     * 内置 Openverse / Internet Archive 是 CC/公共领域音频，对中文流行曲命中率较低；
+     * 用户在「设置 → 歌曲源 → 在线音频源」填了自己的接口后，这里会自动命中并切音频+同步歌词。
+     */
+    private fun autoTryCommunityAudio(song: Song, error: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastAudioFallbackAt < 60_000L) return
+        lastAudioFallbackAt = now
+        DiagLog.add("AUDIO", "MV失败($error)，尝试公开社区音频兜底 标题=${song.title}")
+        io.execute {
+            val hit = runCatching { CommunityMediaSources.searchAudio(song.title, song.singer) }.getOrNull()
+            main.post {
+                if (hit == null) {
+                    DiagLog.add("AUDIO", "未找到匹配的公开在线音频 标题=${song.title}")
+                } else if (!isFinishing && !isDestroyed) {
+                    playOnlineAudio(song, hit)
+                }
+            }
+        }
+    }
+
+    /** 用公开在线音频 URL + 同步 LRC 播放（复用 VideoView 的音频播放与进度/歌词 ticker）。 */
+    private fun playOnlineAudio(song: Song, hit: CommunityMediaSources.AudioHit) {
+        if (player == null) player = videoBackground
+        audioFallbackMode = true
+        playbackPreparing = true
+        playWhenPrepared = true
+        playbackGeneration++
+        songRetryCount = 0
+        releaseVocalPlayer()
+        currentSong = song
+        song.downloadUrl = hit.url
+        loadLyrics(song)
+        if (!hit.lrc.isNullOrBlank()) applyOnlineLyrics(hit.lrc)
+        setupPlayerListeners(song, 0, playbackGeneration)
+        runCatching {
+            player!!.stopPlayback()
+            player!!.setVideoURI(Uri.parse(hit.url))
+            if (playWhenPrepared) player!!.start()
+        }.onFailure {
+            playbackPreparing = false
+            audioFallbackMode = false
+            DiagLog.add("AUDIO", "在线音频播放失败 标题=${song.title} 原因=${it.message}")
+            toast("在线音频播放失败：${it.message}")
+            return
+        }
+        DiagLog.add("AUDIO", "已切换在线音频 标题=${song.title} 源=${hit.source} host=" +
+            runCatching { java.net.URI(hit.url).host }.getOrNull())
+        toast("已切换在线音频（${hit.source}）+ 同步歌词")
     }
 
     /**
@@ -5587,6 +5644,7 @@ class MainActivity : AppCompatActivity() {
             playWhenPrepared = true
             hidePlaybackNoticeNow()
             releaseVocalPlayer()
+            audioFallbackMode = false
             currentSong = song
             loadLyrics(song)
             persistRuntimeState()
@@ -5620,6 +5678,7 @@ class MainActivity : AppCompatActivity() {
     private fun playLocalFile(song: Song, startPositionMs: Int = 0) {
         try {
             playbackPreparing = true
+            audioFallbackMode = false
             val localPath = song.path
             if (localPath.isNullOrEmpty()) {
                 playbackPreparing = false
@@ -5824,6 +5883,9 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(4), dp(16), dp(8))
             setLineSpacing(0f, 1.1f)
         }
+        var dialogRef: AlertDialog? = null
+        var refreshFn: (() -> Unit)? = null
+
         fun renderPrefetchRow(view: TextView) {
             view.text = "窗口期预下载（已点队列下 2 首）：" +
                 (if (SongSourceConfig.prefetchEnabled()) "开 · 点击关闭" else "关 · 点击开启")
@@ -5844,6 +5906,20 @@ class MainActivity : AppCompatActivity() {
                 toast(if (next) "已开启窗口期预下载（已点队列接下来 2 首）" else "已关闭窗口期预下载")
             }
         }
+        fun renderAudioRow(view: TextView) {
+            val ep = CommunityMediaSources.customAudioEndpoint()
+            view.text = "在线音频源：" + (if (ep == null) "仅内置公开源（点击设置自定义）" else "$ep · 点击修改/清除")
+        }
+        val audioRow = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.rgb(215, 220, 255))
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+            setBackgroundResource(R.drawable.bg_btn_glass)
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            TvFocusStyler.installAction(this)
+            setOnClickListener { promptAudioSource { refreshFn?.invoke() } }
+        }
         val listBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(4), 0, dp(4), dp(8))
@@ -5852,6 +5928,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             addView(header, LinearLayout.LayoutParams(-1, -2))
             addView(prefetchRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(6) })
+            addView(audioRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
             addView(listBox, LinearLayout.LayoutParams(-1, -2))
         }
         val scroll = ScrollView(this).apply {
@@ -5872,7 +5949,6 @@ class MainActivity : AppCompatActivity() {
             addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(actions, LinearLayout.LayoutParams(-1, -2))
         }
-        var dialogRef: AlertDialog? = null
 
         fun smallButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
             text = label
@@ -5903,6 +5979,7 @@ class MainActivity : AppCompatActivity() {
         fun refresh() {
             listBox.removeAllViews()
             renderPrefetchRow(prefetchRow)
+            renderAudioRow(audioRow)
             val hosts = SongSourceConfig.hosts()
             header.text = if (hosts.isEmpty()) {
                 (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +
@@ -5993,6 +6070,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    /** 配置在线音频兜底接口（留空则只用内置公开源：LRCLIB 歌词 + Openverse / Internet Archive）。 */
+    private fun promptAudioSource(onDone: () -> Unit) {
+        val input = EditText(this).apply {
+            hint = "留空=仅内置公开源，或 http://host/audio"
+            setText(CommunityMediaSources.customAudioEndpoint())
+            setSingleLine(true)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.rgb(150, 150, 170))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("在线音频源")
+            .setMessage(
+                "接口约定：GET <地址>?title=歌名&artist=歌手\n" +
+                    "返回 {\"audioUrl\":\"https://...\",\"lrc\":\"[00:12.3]...\"}\n" +
+                    "留空保存即只使用内置公开源。歌词默认从 LRCLIB 公开库自动匹配。",
+            )
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val raw = input.text?.toString()?.trim().orEmpty()
+                if (raw.isNotEmpty() && !raw.startsWith("http://", true) && !raw.startsWith("https://", true)) {
+                    toast("地址须以 http:// 或 https:// 开头")
+                    return@setPositiveButton
+                }
+                CommunityMediaSources.setCustomAudioEndpoint(raw.ifEmpty { null })
+                DiagLog.add("AUDIO", "在线音频源=" + (raw.ifEmpty { "仅内置公开源" }))
+                toast(if (raw.isEmpty()) "已清除，仅用内置公开源" else "已设置在线音频源")
+                onDone()
+            }
+            .create()
+            .showForTv()
+    }
+
     /** 手动输入一个源地址并添加到源池最前面。 */
     private fun promptAddSource(onDone: () -> Unit) {
         val input = EditText(this).apply {
@@ -6062,10 +6172,27 @@ class MainActivity : AppCompatActivity() {
             .setTitle("下载诊断")
             .setView(scroll)
             .setNegativeButton("关闭", null)
+            .setNeutralButton("尝试在线音频", null)
             .setPositiveButton("重新自检", null)
             .create()
         dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) {
             fitDialogToScreen(dialog, scroll, textView, preferredWidthDp = 640, widthRatio = 0.88f)
+            val audioButton = dialog.getButton(DialogInterface.BUTTON_NEUTRAL)
+            audioButton?.setOnClickListener {
+                val target = song ?: currentSong
+                if (target == null) { toast("请先点一首歌"); return@setOnClickListener }
+                audioButton.isEnabled = false
+                audioButton.text = "查找中..."
+                io.execute {
+                    val hit = runCatching { CommunityMediaSources.searchAudio(target.title, target.singer) }.getOrNull()
+                    main.post {
+                        audioButton.isEnabled = true
+                        audioButton.text = "尝试在线音频"
+                        if (hit == null) toast("公开社区源暂无匹配音频（可设置自定义在线音频源）")
+                        else playOnlineAudio(target, hit)
+                    }
+                }
+            }
             dialog.getButton(DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
                 val button = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
                 if (musicno.isBlank()) return@setOnClickListener
@@ -6326,6 +6453,11 @@ class MainActivity : AppCompatActivity() {
                     DiagLog.add("MAIN", "下载失败 标题=${song.title} 原因=$error")
                     lastFailedDownloadSong = song
                     showDownloadDiagDialog(song, error)
+                    if (error.contains("403") || error.contains("公告") || error.contains("停用") ||
+                        error.contains("无法生成下载地址") || error.contains("失败")
+                    ) {
+                        autoTryCommunityAudio(song, error)
+                    }
                 })
             }
         })
@@ -6912,26 +7044,50 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadLyrics(song: Song?) {
         lyricLines.clear()
-        if (song == null || !hasUrl(song.lyricPath)) {
+        if (song == null) {
             showLyricText("暂无歌词", "")
             return
         }
         val lyricPath = song.lyricPath.orEmpty()
-        val file = File(lyricPath)
-        if (!file.exists() || !file.getName().lowercase().endsWith(".lrc")) {
-            showLyricText("歌词文件：" + file.getName(), "暂仅同步 LRC 歌词")
-            return
-        }
-        try {
-            BufferedReader(InputStreamReader(FileInputStream(file), "UTF-8")).use { reader ->
-                var line: String?
-                while ((reader.readLine().also { line = it }) != null) parseLyricLine(line)
-                Collections.sort(lyricLines, compareBy { it!!.timeMs })
-                updateLyricView()
+        if (hasUrl(lyricPath)) {
+            val file = File(lyricPath)
+            if (!file.exists() || !file.getName().lowercase().endsWith(".lrc")) {
+                showLyricText("歌词文件：" + file.getName(), "暂仅同步 LRC 歌词")
+                return
             }
-        } catch (e: Exception) {
-            showLyricText("歌词读取失败", e.message)
+            try {
+                BufferedReader(InputStreamReader(FileInputStream(file), "UTF-8")).use { reader ->
+                    var line: String?
+                    while ((reader.readLine().also { line = it }) != null) parseLyricLine(line)
+                    Collections.sort(lyricLines, compareBy { it!!.timeMs })
+                    updateLyricView()
+                    if (lyricLines.isNotEmpty()) return
+                }
+            } catch (e: Exception) {
+                showLyricText("歌词读取失败", e.message)
+            }
+        } else {
+            showLyricText("暂无歌词", "")
         }
+        // 本地没有有效 LRC → 从公开社区 LRCLIB 按歌名+歌手补同步歌词（含磁盘缓存）。
+        val id = stableId(song)
+        io.execute {
+            val lrc = runCatching { CommunityMediaSources.fetchLyrics(song.title, song.singer) }.getOrNull()
+            main.post {
+                if (lrc.isNullOrBlank() || currentSong == null || currentSong?.let { stableId(it) } != id || lyricLines.isNotEmpty()) {
+                    return@post
+                }
+                applyOnlineLyrics(lrc)
+                DiagLog.add("AUDIO", "LRCLIB 同步歌词已载入 标题=${song.title} 行数=${lyricLines.size}")
+            }
+        }
+    }
+
+    private fun applyOnlineLyrics(lrc: String) {
+        lyricLines.clear()
+        lrc.lineSequence().forEach { parseLyricLine(it) }
+        Collections.sort(lyricLines, compareBy { it!!.timeMs })
+        updateLyricView()
     }
 
     private fun parseLyricLine(line: String?) {
