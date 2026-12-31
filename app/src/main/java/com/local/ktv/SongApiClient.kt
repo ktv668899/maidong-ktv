@@ -92,7 +92,11 @@ object SongApiClient {
         }
         // 桥可用但 JS 没取到地址（或超时）时，同样再给原生解析器一次机会，
         // 避免 JS 侧偶发失败直接把第一首歌判死。
-        val url = result.get() ?: resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        // ⚠️ 必须把空串也当作失败：桥失败时回调可能是 ""（不是 null），
+        // 只用 `?:` 会被空串短路，原生兜底永远不会执行。
+        val url = result.get()?.takeIf { it.isNotBlank() }
+            ?: resolveNatively(musicno, resolution, h265)?.takeIf { it.isNotBlank() }
+            ?: fetchFromDb(musicno)
         if (url != null) {
             // 成功取到歌曲 URL → 歌曲源窗口已恢复/未到期, 复位到期提示状态。
             Eac19WindowGuard.noteUrlOk()

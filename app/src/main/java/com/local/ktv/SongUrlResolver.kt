@@ -39,10 +39,13 @@ object SongUrlResolver {
     private const val VN = "4.1.3.03281430"
     private const val TIMEOUT_MS = 8_000
 
+    // mm.kk456.top 放首位：其余几个源实测已不可用（w.w345.my 返回 HTML 跳转、
+    // desktok.top 404、zk 系 do.php 超时/500），先试可用源少等几秒。
     private val DEFAULT_HOSTS = listOf(
+        "http://mm.kk456.top",
+        "http://zk.ktv1.top:6677",
         "http://w.w345.my",
         "http://desktok.top",
-        "http://mm.kk456.top",
         "http://w.w345.my:66",
         "http://z.w345.my",
         "http://b.sktv.top",

@@ -25,8 +25,11 @@
     SDK_KEY: '19042303a8374f67ae3fe1e25c97936f',
     VN:      '4.100.5.11121504',
     VER:     '4',
-    // 歌曲源(唯一; 运行时按可用性自动排序, 解析失败的源沉底)。
+    // 歌曲源(运行时按可用性自动排序, 解析失败的源沉底)。
+    // ⚠️ zk.ktv1.top:6677 的 do.php 可能整段不可用(实测 15s 后回 code=500「上游请求失败」,
+    // 超过 8s 超时), 必须保留备用源 mm.kk456.top(与原生兜底 SongUrlResolver 同一份清单)。
     HOSTS:   [
+      'http://mm.kk456.top',
       'http://zk.ktv1.top:6677',
     ],
     MWS:     'https://mws.cherryonline.cn',

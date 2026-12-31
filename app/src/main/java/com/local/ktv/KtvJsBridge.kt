@@ -302,7 +302,10 @@ class KtvJsBridge(context: Context) {
     private fun complete(requestId: String, url: String?) {
         // 广告过滤已按需求全部移除(域名白名单 / demo 兜底 / AdVideoFilter 均已删除):
         // 取址结果原样返回, 由下载层直接使用。
-        callbacks.remove(requestId)?.invoke(url)
+        // ⚠️ JS 取址失败时回调的是空字符串 `''` 而不是 null（finish(url || '')），
+        // 这里统一归一成 null：否则调用方 `?:` 原生兜底会被空串短路，导致
+        // 「JS 取不到地址 → 原生兜底不执行 → 无法生成下载地址」。
+        callbacks.remove(requestId)?.invoke(url?.takeIf { it.isNotBlank() })
     }
 
     private fun readAssetScript(): String =
