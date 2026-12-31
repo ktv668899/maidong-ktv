@@ -112,7 +112,9 @@ import java.util.Locale
 import java.util.LinkedHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.Any
 import kotlin.Array
 import kotlin.Boolean
@@ -142,6 +144,11 @@ class MainActivity : AppCompatActivity() {
     private val keyboardSearchRunnable = Runnable { performSearch() }
     private val io: ExecutorService = Executors.newFixedThreadPool(4)
     private val stateIo: ExecutorService = Executors.newSingleThreadExecutor()
+    /** 单线程串行预下载：不在窗口有效时并发抢源（并发/过量请求会放大 403 风控）。 */
+    private val prefetchIo: ExecutorService = Executors.newSingleThreadExecutor()
+    private val prefetchActive = AtomicBoolean(false)
+    /** 一次窗口有效时预下载的「已点」队列歌曲数（新 IP 约 2 次取址额度，多了也容易撞 403）。 */
+    private val prefetchCount = 2
 
     /**
      * 「切歌 → 公放」专用单线程执行器。
@@ -2072,6 +2079,81 @@ class MainActivity : AppCompatActivity() {
         DiagLog.add("MAIN", "403 后重试取址 标题=${song.title}")
         toast("正在重试：${song.title}")
         downloadSong(song)
+    }
+
+    /**
+     * 源站窗口有效时的队列预下载。
+     *
+     * 背景：e.ac19.cn 的取址额度按出口 IP 计（约 10 分钟 / 2 次），
+     * 用户手动点歌时经常第一首成功、第二首就 403。这里在每首歌下载成功的瞬间，
+     * 把「已点」队列里紧随其后的 2 首未缓存歌曲串行下好，相当于把窗口额度用在本来就要唱的歌上。
+     * 串行（prefetchIo 单线程）而非并发，prefetchActive 防止预下载歌曲再次触发预下载。
+     */
+    private fun schedulePrefetch(completed: Song) {
+        if (prefetchActive.get() || !KtvNetworkMonitor.online) return
+        if (autoDeleteSongs && isBelowReservedStorage()) return
+        val queue = orderQueue?.toList().orEmpty()
+        if (queue.isEmpty()) return
+        val completedId = stableId(completed)
+        val startIndex = queue.indexOfFirst { stableId(it) == completedId }
+        val candidates = queue.drop(if (startIndex >= 0) startIndex + 1 else 0)
+            .filter { candidate ->
+                stableId(candidate) != completedId &&
+                    !hasPlayableLocalFile(candidate) &&
+                    !SongOkDownloadManager.isDownloading(candidate) &&
+                    !SongOkDownloadManager.isDownloaded(candidate)
+            }
+            .take(prefetchCount)
+        if (candidates.isEmpty() || !prefetchActive.compareAndSet(false, true)) return
+        DiagLog.add(
+            "PREFETCH",
+            "窗口有效，串行预下载接下来 ${candidates.size} 首: ${candidates.joinToString("、") { it.title ?: stableId(it) }}",
+        )
+        prefetchIo.execute {
+            try {
+                var ok = 0
+                for (candidate in candidates) {
+                    if (!KtvNetworkMonitor.online) break
+                    if (autoDeleteSongs && isBelowReservedStorage()) break
+                    if (prefetchSongSync(candidate)) ok++
+                }
+                DiagLog.add("PREFETCH", "预下载结束 成功=$ok/${candidates.size}")
+            } finally {
+                prefetchActive.set(false)
+            }
+        }
+    }
+
+    /** 在单线程预下载通道里等一首歌下载完成/失败（最多 4 分钟），保证严格串行。 */
+    private fun prefetchSongSync(song: Song): Boolean {
+        val latch = CountDownLatch(1)
+        val ok = AtomicBoolean(false)
+        val settled = AtomicBoolean(false)
+        main.post {
+            if (!settled.compareAndSet(false, true)) {
+                latch.countDown()
+                return@post
+            }
+            if (SongOkDownloadManager.isDownloading(song) || hasPlayableLocalFile(song)) {
+                latch.countDown()
+                return@post
+            }
+            downloadSong(song, object : DownloadCallback {
+                override fun onDownloadStart(s: Song) {}
+                override fun onDownloadProgress(s: Song, progress: Int) {}
+                override fun onDownloadReadyToPlay(s: Song) {}
+                override fun onDownloadComplete(s: Song, localPath: String) {
+                    ok.set(true)
+                    latch.countDown()
+                }
+                override fun onDownloadFailed(s: Song, error: String) {
+                    DiagLog.add("PREFETCH", "预下载失败 标题=${s.title} 原因=$error")
+                    latch.countDown()
+                }
+            })
+        }
+        runCatching { latch.await(4, TimeUnit.MINUTES) }
+        return ok.get()
     }
 
     private fun showExitDialog() {
@@ -6195,6 +6277,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 })
                 enforceStorageReserve()
+                // 当前这首已经成功取址并下载完成 → 说明源站窗口仍有效，趁窗口还在
+                // 串行预下载「已点」队列里接下来的 1~2 首，避免轮到它们时撞 403。
+                schedulePrefetch(song)
             }
 
             override fun onDownloadFailed(song: Song, error: String) {
