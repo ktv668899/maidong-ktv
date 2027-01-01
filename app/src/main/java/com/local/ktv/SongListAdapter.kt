@@ -3,7 +3,6 @@ package com.local.ktv
 import android.content.Context
 import android.graphics.Color
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
@@ -296,14 +295,8 @@ class SongListAdapter(
         view.isFocusableInTouchMode = false
         view.isClickable = true
         TvFocusStyler.install(view)
-        view.setOnTouchListener { target, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> target.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.82f).setDuration(80L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    target.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120L).start()
-            }
-            false
-        }
+        // 触屏按压反馈：按下略缩，抬起回弹；不拦截事件，点按/长按/列表滑动照常。
+        TouchSupport.installPressScale(view, pressedScale = 0.96f, pressedAlpha = 0.82f)
     }
 
     private fun dp(value: Int): Int = (value * density + 0.5f).toInt()

@@ -62,7 +62,7 @@ class SettingsListAdapter(
             }, LinearLayout.LayoutParams(0, dp(72), 1f).apply { marginStart = dp(10) })
 
             if (entry.checked != null) {
-                addView(Switch(context).apply {
+                val toggle = Switch(context).apply {
                     id = actionIds[position]
                     nextFocusUpId = if (position == 0 && topFocusId != View.NO_ID) {
                         topFocusId
@@ -84,7 +84,13 @@ class SettingsListAdapter(
                         post { requestFocus() }
                     }
                     TvFocusStyler.installAction(this)
-                }, LinearLayout.LayoutParams(dp(70), dp(42)))
+                }
+                addView(toggle, LinearLayout.LayoutParams(dp(70), dp(42)))
+                // 触屏: 整行可点(点到行文字/图标也能切换), 点击转发给开关本身以保持勾选状态同步;
+                // 行本身不参与遥控器焦点链(suppressFill(focusable=false)), 方向键导航不变。
+                isClickable = true
+                setOnClickListener { toggle.performClick() }
+                TvFocusStyler.suppressFill(this, focusable = false)
             } else {
                 addView(label(entry.actionText, 16, Color.WHITE).apply {
                     id = actionIds[position]

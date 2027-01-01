@@ -242,11 +242,15 @@ class KtvJsBridge(context: Context) {
         callback: (String?) -> Unit,
     ) {
         if (!ready || destroyed) {
+            DiagLog.add("JS", "getSongUrl 跳过 musicno=$musicNo ready=$ready destroyed=$destroyed")
             callback(null)
             return
         }
+        DiagLog.add("JS", "getSongUrl 下发 musicno=$musicNo resolution=$resolution")
         val requestId = UUID.randomUUID().toString()
         callbacks[requestId] = callback
+        // 当前生效的歌曲源池（用户在设置页改过就用用户的，否则内置默认池）。
+        val hostsJson = org.json.JSONArray(SongSourceConfig.hosts()).toString()
         val script = """
             (function() {
               var requestId = ${JSONObject.quote(requestId)};
@@ -266,7 +270,7 @@ class KtvJsBridge(context: Context) {
                     window.KtvApiConfig.VER = '2.0';
                     window.KtvApiConfig.VN = '4.1.3.03281430';
                   }
-                  window.api = new window.KtvApi({mac: ${JSONObject.quote(DEVICE_MAC)}, sn: ${JSONObject.quote(DEVICE_SN)}, maxDeviceRetries: 0, debug: true});
+                  window.api = new window.KtvApi({mac: ${JSONObject.quote(DEVICE_MAC)}, sn: ${JSONObject.quote(DEVICE_SN)}, hosts: $hostsJson, maxDeviceRetries: 0, debug: true});
                   var _regen = window.api.regenerateDevice;
                   window.api.regenerateDevice = function() {
                     _regen.call(window.api);
@@ -302,7 +306,15 @@ class KtvJsBridge(context: Context) {
     private fun complete(requestId: String, url: String?) {
         // 广告过滤已按需求全部移除(域名白名单 / demo 兜底 / AdVideoFilter 均已删除):
         // 取址结果原样返回, 由下载层直接使用。
-        callbacks.remove(requestId)?.invoke(url)
+        // ⚠️ JS 取址失败时回调的是空字符串 `''` 而不是 null（finish(url || '')），
+        // 这里统一归一成 null：否则调用方 `?:` 原生兜底会被空串短路，导致
+        // 「JS 取不到地址 → 原生兜底不执行 → 无法生成下载地址」。
+        val normalized = url?.takeIf { it.isNotBlank() }
+        DiagLog.add(
+            "JS",
+            "取址回调 " + (normalized?.let { "成功 host=${runCatching { java.net.URI(it).host }.getOrNull()}" } ?: "空/失败"),
+        )
+        callbacks.remove(requestId)?.invoke(normalized)
     }
 
     private fun readAssetScript(): String =
@@ -312,7 +324,7 @@ class KtvJsBridge(context: Context) {
         runCatching {
             file.isFile && file.length() in 1_001..500_000 &&
                 file.readText(Charsets.UTF_8).let {
-                    it.contains("KtvApi") && it.contains("KTV_BRIDGE_API: 9")
+                    it.contains("KtvApi") && it.contains("KTV_BRIDGE_API: 11")
                 }
         }.getOrDefault(false)
 
@@ -338,7 +350,7 @@ class KtvJsBridge(context: Context) {
                     val script = String(bytes, StandardCharsets.UTF_8)
                     require(
                         script.length > 1000 && script.contains("KtvApi") &&
-                            script.contains("KTV_BRIDGE_API: 9"),
+                            script.contains("KTV_BRIDGE_API: 11"),
                     ) { "Invalid or incompatible JS file" }
                     tempFile.writeText(script, Charsets.UTF_8)
                     if (!tempFile.renameTo(cacheFile)) {
@@ -456,6 +468,11 @@ class KtvJsBridge(context: Context) {
             // 补发第二次(限流时补发只会双倍放大请求量,加速被源限流)。
             val raw = rawRequest(method, url, body, headersJson, timeoutMs)
             val status = runCatching { JSONObject(raw).optInt("status") }.getOrDefault(0)
+            DiagLog.add(
+                "HTTP",
+                "$method ${runCatching { java.net.URI(url).host }.getOrNull()} raw=$status " +
+                    runCatching { JSONObject(raw).optString("error").take(60) }.getOrDefault(""),
+            )
             if (status > 0) {
                 // 远程日志: 风控/服务端错误(403/5xx)实时上报, 便于排查间歇性点歌失败。
                 if (status == 403 || status >= 500) {
@@ -472,6 +489,11 @@ class KtvJsBridge(context: Context) {
             Log.w(TAG, "raw socket connect failed, falling back to HttpURLConnection: $url")
             val fallback = httpRequest(method, url, body, headersJson, timeoutMs)
             val fallbackStatus = runCatching { JSONObject(fallback).optInt("status") }.getOrDefault(0)
+            DiagLog.add(
+                "HTTP",
+                "$method ${runCatching { java.net.URI(url).host }.getOrNull()} fallback=$fallbackStatus " +
+                    runCatching { JSONObject(fallback).optString("error").take(60) }.getOrDefault(""),
+            )
             if (fallbackStatus == 0) {
                 // 两个通道都失败 → 网络不可达/解析失败, 实时上报。
                 val err = runCatching { JSONObject(fallback).optString("error") }.getOrDefault("")

@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Color
 import android.text.TextUtils
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
@@ -124,14 +123,8 @@ class QuickSearchAdapter(
     }
 
     private fun installPress(view: View) {
-        view.setOnTouchListener { target, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> target.animate().scaleX(0.97f).scaleY(0.97f).alpha(0.86f).setDuration(70L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    target.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120L).start()
-            }
-            false
-        }
+        // 触屏按压反馈：按下略缩，抬起回弹；不拦截事件，点按/长按/列表滑动照常。
+        TouchSupport.installPressScale(view, pressedScale = 0.97f, pressedAlpha = 0.86f)
     }
 
     private fun dp(value: Int): Int = (value * density + 0.5f).toInt()

@@ -23,6 +23,9 @@ object SongApiClient {
     @JvmStatic
     fun init(context: Context) {
         if (bridge != null) return
+        // 歌曲源池（用户可在「设置 → 歌曲源」里切换/添加）必须先初始化，
+        // 原生兜底与 JS 桥都从 SongSourceConfig.hosts() 取源。
+        SongSourceConfig.init(context)
         bridge = KtvJsBridge(context)
         // 原生兜底取址通道：复用桥的「干净请求」裸 Socket（与 JS 同一条路，风控表现一致），
         // 但**不依赖 WebView 是否可用** —— 老盒子上 WebView 不可用时唯一能取到地址的路径。
@@ -55,12 +58,18 @@ object SongApiClient {
         // 主线程只做本地的 DB 兜底，网络取址一律留给后台线程。
         if (Looper.myLooper() == Looper.getMainLooper()) {
             Log.w(TAG, "Synchronous request on main thread; using DB fallback only")
+            DiagLog.add("API", "取址 $musicno 在主线程调用 → 仅DB兜底")
             return fetchFromDb(musicno)
         }
-        val bridge = bridge ?: return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        DiagLog.add("API", "取址开始 musicno=$musicno resolution=$resolution")
+        val bridge = bridge ?: run {
+            DiagLog.add("API", "JS桥未初始化 → 原生兜底")
+            return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        }
         // 已判定本机 WebView 不可用 → 不再每次白等 15 秒，直接用原生通道。
         // （极米 H1S 实测：每次都等满 15 秒，远程日志里每首歌前都有一条「15s 未就绪」。）
         if (bridge.isUnavailable()) {
+            DiagLog.add("API", "JS桥已标记不可用 → 原生兜底")
             return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
         }
         // 等待 JS 桥"当前"真正就绪。首次冷启动时隐藏 WebView 的初始化在低性能设备
@@ -78,6 +87,7 @@ object SongApiClient {
             // 「无法生成下载地址」且远程日志里连一条 JS 日志都没有。现在改走原生解析器，
             // 并把"不可用"记成持久状态（只上报一次），后续点歌不再等这 15 秒。
             Log.w(TAG, "Bridge not ready after wait, native resolver")
+            DiagLog.add("API", "JS桥 15s 未就绪 → 原生兜底")
             bridge.markUnavailable("15s 未就绪")
             return resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
         }
@@ -85,20 +95,43 @@ object SongApiClient {
         val latch = CountDownLatch(1)
         bridge.getSongUrl(musicno, resolution, h265) { url -> result.set(url); latch.countDown() }
         // JS 需要覆盖主/备节点和最多 3 次设备重试；略长于桥内 180 秒总超时。
+        val jsStartedAt = System.currentTimeMillis()
         try {
             latch.await(185, TimeUnit.SECONDS)
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
+        val jsUrl = result.get()?.takeIf { it.isNotBlank() }
+        DiagLog.add(
+            "API",
+            "JS取址 " + (if (jsUrl != null) "成功 host=${urlHost(jsUrl)}" else "失败/空") +
+                " 用时=${System.currentTimeMillis() - jsStartedAt}ms",
+        )
         // 桥可用但 JS 没取到地址（或超时）时，同样再给原生解析器一次机会，
         // 避免 JS 侧偶发失败直接把第一首歌判死。
-        val url = result.get() ?: resolveNatively(musicno, resolution, h265) ?: fetchFromDb(musicno)
+        // ⚠️ 必须把空串也当作失败：桥失败时回调可能是 ""（不是 null），
+        // 只用 `?:` 会被空串短路，原生兜底永远不会执行。
+        val nativeUrl = if (jsUrl == null) {
+            val t0 = System.currentTimeMillis()
+            val r = resolveNatively(musicno, resolution, h265)?.takeIf { it.isNotBlank() }
+            DiagLog.add(
+                "API",
+                "原生取址 " + (if (r != null) "成功 host=${urlHost(r)}" else "失败") +
+                    " 用时=${System.currentTimeMillis() - t0}ms",
+            )
+            r
+        } else null
+        val url = jsUrl ?: nativeUrl ?: fetchFromDb(musicno)
+        DiagLog.add("API", "取址结束 musicno=$musicno 结果=" + (url?.let(::urlHost) ?: "无"))
         if (url != null) {
             // 成功取到歌曲 URL → 歌曲源窗口已恢复/未到期, 复位到期提示状态。
             Eac19WindowGuard.noteUrlOk()
         }
         return url
     }
+
+    private fun urlHost(url: String): String =
+        runCatching { java.net.URI(url).host }.getOrNull() ?: "?"
 
     /**
      * 原生兜底取址：WebView 不可用（老盒子）或 JS 没取到地址时使用。

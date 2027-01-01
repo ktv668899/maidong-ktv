@@ -3,7 +3,6 @@ package com.local.ktv
 import android.content.Context
 import android.graphics.Color
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
@@ -78,14 +77,8 @@ class PlaylistGridAdapter(
             setPadding(dp(4), 0, dp(4), 0)
         }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34), Gravity.BOTTOM))
 
-        setOnTouchListener { view, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.96f).scaleY(0.96f).alpha(0.86f).setDuration(70L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    view.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120L).start()
-            }
-            false
-        }
+        // 触屏按压反馈：按下略缩，抬起回弹；不拦截事件，点按/列表滑动照常。
+        TouchSupport.installPressScale(this, pressedScale = 0.96f, pressedAlpha = 0.86f)
         setOnClickListener { onPlaylistClick(playlist) }
         TvFocusStyler.install(this)
     }

@@ -32,6 +32,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
@@ -111,7 +112,9 @@ import java.util.Locale
 import java.util.LinkedHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.Any
 import kotlin.Array
 import kotlin.Boolean
@@ -141,6 +144,11 @@ class MainActivity : AppCompatActivity() {
     private val keyboardSearchRunnable = Runnable { performSearch() }
     private val io: ExecutorService = Executors.newFixedThreadPool(4)
     private val stateIo: ExecutorService = Executors.newSingleThreadExecutor()
+    /** 单线程串行预下载：不在窗口有效时并发抢源（并发/过量请求会放大 403 风控）。 */
+    private val prefetchIo: ExecutorService = Executors.newSingleThreadExecutor()
+    private val prefetchActive = AtomicBoolean(false)
+    /** 一次窗口有效时预下载的「已点」队列歌曲数（新 IP 约 2 次取址额度，多了也容易撞 403）。 */
+    private val prefetchCount = 2
 
     /**
      * 「切歌 → 公放」专用单线程执行器。
@@ -282,6 +290,12 @@ class MainActivity : AppCompatActivity() {
      * @return 当前播放的歌曲,未播放时返回 null
      */
     var currentSong: Song? = null
+    /** 最近一次下载失败的歌：源站 403 恢复提示里「重试取址」直接重下这一首。 */
+    @Volatile private var lastFailedDownloadSong: Song? = null
+    /** 是否处于「公开在线音频 + 同步歌词」兜底播放模式。 */
+    @Volatile private var audioFallbackMode = false
+    /** 自动尝试在线音频兜底的最小间隔，避免所有歌连续失败时反复请求公开接口。 */
+    @Volatile private var lastAudioFallbackAt = 0L
         private set
     private var currentVocalPath = ""
     private var lyricCurrent: TextView? = null
@@ -532,10 +546,17 @@ class MainActivity : AppCompatActivity() {
                     .setTitle("歌曲源临时受限")
                     .setMessage(
                         "歌曲源在当前网络(公网 IP)下暂时无法获取新歌播放地址(风控/试用窗口)。\n\n" +
-                            "解决办法：重启光猫/路由器重新拨号更换公网 IP，恢复后即可继续点歌。\n\n" +
+                            "换网络(手机热点/切 Wi-Fi/重启光猫重拨)拿到新的公网 IP 后立即恢复；" +
+                            "在 App 里换设备号、换源参数都没用——额度是按出口 IP 记的。\n\n" +
                             "已缓存的歌曲不受影响，可正常播放。",
                     )
-                    .setPositiveButton("知道了", null)
+                    .setPositiveButton("重试取址") { _, _ -> retryAfterSourceRecovered() }
+                    .setNeutralButton("网络设置") { _, _ ->
+                        runCatching {
+                            startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
+                        }.onFailure { toast("无法打开系统网络设置") }
+                    }
+                    .setNegativeButton("知道了", null)
                     .create()
                     .showForTv(DialogInterface.BUTTON_POSITIVE)
             }
@@ -553,6 +574,9 @@ class MainActivity : AppCompatActivity() {
         }
         // Keep initialization on the loading state until the external catalog is ready.
         SongApiClient.init(this)  // 主线程初始化 JS Bridge
+        CommunityMediaSources.init(this)
+        // 清理历史上被源站「版本停用公告」污染的缓存文件（按精确大小识别，不误删真歌）。
+        io.execute { runCatching { SongOkDownloadManager.purgeAnnouncementFiles() } }
         initializeDatabase()
         startRemoteServer()
         updateMobileQrOverlay()
@@ -2043,6 +2067,157 @@ class MainActivity : AppCompatActivity() {
         return this
     }
 
+    /**
+     * 音频兜底（限频 20s，避免失败队列反复查）：依次找本机音乐库 / 自定义音频源 /
+     * 已开启时的公开社区源，命中即播放音频 + LRCLIB 同步歌词。
+     * @return true 表示本次获准尝试（调用方可暂不跳下一首，等待异步结果）
+     */
+    private fun autoTryCommunityAudio(song: Song, error: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (now - lastAudioFallbackAt < 20_000L) return false
+        lastAudioFallbackAt = now
+        DiagLog.add("AUDIO", "MV失败($error)，尝试音频兜底 标题=${song.title}")
+        val expectedGeneration = playbackGeneration
+        io.execute {
+            val hit = runCatching { CommunityMediaSources.searchAudio(song.title, song.singer) }.getOrNull()
+            main.post {
+                if (isFinishing || isDestroyed || expectedGeneration != playbackGeneration) return@post
+                if (hit == null) {
+                    DiagLog.add("AUDIO", "未找到可用音频（本机音乐库/自定义音频源） 标题=${song.title}")
+                    toast("暂无可用音频：可把歌曲放进平板音乐目录，或在歌曲源里设置在线音频源")
+                } else {
+                    playOnlineAudio(song, hit)
+                }
+            }
+        }
+        return true
+    }
+
+    /** 用公开在线音频 URL + 同步 LRC 播放（复用 VideoView 的音频播放与进度/歌词 ticker）。 */
+    private fun playOnlineAudio(song: Song, hit: CommunityMediaSources.AudioHit) {
+        if (player == null) player = videoBackground
+        audioFallbackMode = true
+        playbackPreparing = true
+        playWhenPrepared = true
+        playbackGeneration++
+        songRetryCount = 0
+        releaseVocalPlayer()
+        currentSong = song
+        song.downloadUrl = hit.url
+        loadLyrics(song)
+        if (!hit.lrc.isNullOrBlank()) applyOnlineLyrics(hit.lrc)
+        setupPlayerListeners(song, 0, playbackGeneration)
+        runCatching {
+            player!!.stopPlayback()
+            player!!.setVideoURI(Uri.parse(hit.url))
+            if (playWhenPrepared) player!!.start()
+        }.onFailure {
+            playbackPreparing = false
+            audioFallbackMode = false
+            DiagLog.add("AUDIO", "在线音频播放失败 标题=${song.title} 原因=${it.message}")
+            toast("在线音频播放失败：${it.message}")
+            return
+        }
+        DiagLog.add("AUDIO", "已切换在线音频 标题=${song.title} 源=${hit.source} host=" +
+            runCatching { java.net.URI(hit.url).host }.getOrNull())
+        toast("已切换在线音频（${hit.source}）+ 同步歌词")
+    }
+
+    /**
+     * 403 风控提示里的「重试取址」：换完网络后不退出重进，直接重建歌曲源会话并重下最近失败的那首。
+     * 出口 IP 未变时重试仍会 403（提示会再次出现），符合预期。
+     */
+    private fun retryAfterSourceRecovered() {
+        SongApiClient.resetSourceSession()
+        SongUrlResolver.refreshHosts()
+        Eac19WindowGuard.noteUrlOk()
+        val song = lastFailedDownloadSong ?: currentSong
+        if (song == null) {
+            toast("请重新点一首歌")
+            return
+        }
+        lastFailedDownloadSong = null
+        DiagLog.add("MAIN", "403 后重试取址 标题=${song.title}")
+        toast("正在重试：${song.title}")
+        downloadSong(song)
+    }
+
+    /**
+     * 源站窗口有效时的队列预下载。
+     *
+     * 背景：e.ac19.cn 的取址额度按出口 IP 计（约 10 分钟 / 2 次），
+     * 用户手动点歌时经常第一首成功、第二首就 403。这里在每首歌下载成功的瞬间，
+     * 把「已点」队列里紧随其后的 2 首未缓存歌曲串行下好，相当于把窗口额度用在本来就要唱的歌上。
+     * 串行（prefetchIo 单线程）而非并发，prefetchActive 防止预下载歌曲再次触发预下载。
+     */
+    private fun schedulePrefetch(completed: Song) {
+        if (!SongSourceConfig.prefetchEnabled()) return
+        if (prefetchActive.get() || !KtvNetworkMonitor.online) return
+        if (autoDeleteSongs && isBelowReservedStorage()) return
+        val queue = orderQueue?.toList().orEmpty()
+        if (queue.isEmpty()) return
+        val completedId = stableId(completed)
+        val startIndex = queue.indexOfFirst { stableId(it) == completedId }
+        val candidates = queue.drop(if (startIndex >= 0) startIndex + 1 else 0)
+            .filter { candidate ->
+                stableId(candidate) != completedId &&
+                    !hasPlayableLocalFile(candidate) &&
+                    !SongOkDownloadManager.isDownloading(candidate) &&
+                    !SongOkDownloadManager.isDownloaded(candidate)
+            }
+            .take(prefetchCount)
+        if (candidates.isEmpty() || !prefetchActive.compareAndSet(false, true)) return
+        DiagLog.add(
+            "PREFETCH",
+            "窗口有效，串行预下载接下来 ${candidates.size} 首: ${candidates.joinToString("、") { it.title ?: stableId(it) }}",
+        )
+        prefetchIo.execute {
+            try {
+                var ok = 0
+                for (candidate in candidates) {
+                    if (!KtvNetworkMonitor.online) break
+                    if (autoDeleteSongs && isBelowReservedStorage()) break
+                    if (prefetchSongSync(candidate)) ok++
+                }
+                DiagLog.add("PREFETCH", "预下载结束 成功=$ok/${candidates.size}")
+            } finally {
+                prefetchActive.set(false)
+            }
+        }
+    }
+
+    /** 在单线程预下载通道里等一首歌下载完成/失败（最多 4 分钟），保证严格串行。 */
+    private fun prefetchSongSync(song: Song): Boolean {
+        val latch = CountDownLatch(1)
+        val ok = AtomicBoolean(false)
+        val settled = AtomicBoolean(false)
+        main.post {
+            if (!settled.compareAndSet(false, true)) {
+                latch.countDown()
+                return@post
+            }
+            if (SongOkDownloadManager.isDownloading(song) || hasPlayableLocalFile(song)) {
+                latch.countDown()
+                return@post
+            }
+            downloadSong(song, object : DownloadCallback {
+                override fun onDownloadStart(s: Song) {}
+                override fun onDownloadProgress(s: Song, progress: Int) {}
+                override fun onDownloadReadyToPlay(s: Song) {}
+                override fun onDownloadComplete(s: Song, localPath: String) {
+                    ok.set(true)
+                    latch.countDown()
+                }
+                override fun onDownloadFailed(s: Song, error: String) {
+                    DiagLog.add("PREFETCH", "预下载失败 标题=${s.title} 原因=$error")
+                    latch.countDown()
+                }
+            })
+        }
+        runCatching { latch.await(4, TimeUnit.MINUTES) }
+        return ok.get()
+    }
+
     private fun showExitDialog() {
         AlertDialog.Builder(this)
             .setTitle("退出确认")
@@ -2448,9 +2623,8 @@ class MainActivity : AppCompatActivity() {
 
         fullScreenContainer!!.removeAllViews()
         fullScreenContainer!!.setBackgroundColor(Color.TRANSPARENT)
-        fullScreenContainer!!.setOnClickListener {
-            setFullScreenChromeVisible(!fullScreenChromeVisible)
-        }
+        // 全屏播放的触摸手势：点按显隐控制层 / 双击播放暂停 / 横向拖动调进度。
+        installFullScreenTouchSupport(fullScreenContainer!!)
 
         val header = LinearLayout(this)
         header.setGravity(Gravity.CENTER_VERTICAL)
@@ -2593,6 +2767,14 @@ class MainActivity : AppCompatActivity() {
         fullScreenSeekBar = SeekBar(this).apply {
             max = 1
             isFocusable = true
+            // 触屏拖动进度条期间不要把控制层收走，抬手后重新计时。
+            setOnTouchListener(OnTouchListener { _, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> main.removeCallbacks(hideFullScreenChromeRunnable)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> rescheduleFullScreenChromeHide()
+                }
+                false
+            })
             setOnSeekBarChangeListener(object : OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (fromUser) {
@@ -2603,6 +2785,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onStartTrackingTouch(seekBar: SeekBar?) {
                     fullScreenSeeking = true
+                    main.removeCallbacks(hideFullScreenChromeRunnable)
                 }
 
                 override fun onStopTrackingTouch(seekBar: SeekBar?) {
@@ -2614,6 +2797,7 @@ class MainActivity : AppCompatActivity() {
                     fullScreenSeeking = false
                     updateLyricView()
                     persistRuntimeState()
+                    rescheduleFullScreenChromeHide()
                 }
             })
         }
@@ -2642,6 +2826,8 @@ class MainActivity : AppCompatActivity() {
         if (!isFullScreen || player == null || fullScreenContainer == null) return
         fullScreenContainer!!.removeAllViews()
         fullScreenContainer!!.setOnClickListener(null)
+        fullScreenContainer!!.setOnTouchListener(null)
+        resetFullScreenTouchState()
         fullScreenContainer!!.setVisibility(View.GONE)
         isFullScreen = false
         playerReturnHost?.let {
@@ -2677,9 +2863,141 @@ class MainActivity : AppCompatActivity() {
         main.removeCallbacks(hideFullScreenChromeRunnable)
         if (visible && isFullScreen) {
             val controls = fullScreenControls
-            if (controls != null && !controls.hasFocus()) {
+            // 触摸模式下不抢焦点：触屏用户点开控制层时不该看到第一个按钮被套上橙色焦点环。
+            if (controls != null && !controls.hasFocus() && !TouchSupport.isTouchMode(window?.decorView)) {
                 controls.getChildAt(0)?.requestFocus()
             }
+            main.postDelayed(hideFullScreenChromeRunnable, 5000L)
+        }
+    }
+
+    /**
+     * 全屏播放的触摸手势支持（触屏设备没有遥控器时的完整操作）：
+     * - 单指点按画面：显示 / 隐藏控制层（与遥控器确认键一致）；
+     * - 双击画面：播放 / 暂停；
+     * - 横向拖动画面：按位移比例预览并跳转播放进度（等价于拖动底部进度条，带时间预览）。
+     *
+     * 控制层按钮、进度条、右上角二维码都是可点击 / 可拖动的子 View，会先消费自己的触摸事件，
+     * 不会走到这里；只有点在画面空白处才进入手势判断。
+     */
+    private fun installFullScreenTouchSupport(container: FrameLayout) {
+        // 保留 click 监听：无障碍服务 / 外接键盘仍可通过 performClick 触发。
+        container.setOnClickListener { setFullScreenChromeVisible(!fullScreenChromeVisible) }
+        container.setOnTouchListener(OnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    fsTouchDownX = event.x
+                    fsTouchDownY = event.y
+                    fsScrubbing = false
+                    fsScrubTarget = -1
+                    // 手指还按在屏幕上时不要把控制层收走。
+                    main.removeCallbacks(hideFullScreenChromeRunnable)
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - fsTouchDownX
+                    val dy = event.y - fsTouchDownY
+                    if (!fsScrubbing && TouchSupport.isHorizontalDrag(this, dx, dy)) {
+                        beginFullScreenScrub()
+                    }
+                    if (fsScrubbing) updateFullScreenScrub(dx, view.width)
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (fsScrubbing) {
+                        finishFullScreenScrub(true)
+                    } else if (!TouchSupport.movedBeyondSlop(this, fsTouchDownX, fsTouchDownY, event.x, event.y)) {
+                        onFullScreenTap(event.x, event.y)
+                    }
+                    rescheduleFullScreenChromeHide()
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (fsScrubbing) finishFullScreenScrub(false)
+                    rescheduleFullScreenChromeHide()
+                }
+            }
+            true
+        })
+    }
+
+    /** 重置全屏手势状态（退出全屏时调用，避免残留的拖动/双击状态影响下次进入）。 */
+    private fun resetFullScreenTouchState() {
+        fsTouchDownX = 0f
+        fsTouchDownY = 0f
+        fsScrubbing = false
+        fsScrubStartProgress = 0
+        fsScrubTarget = -1
+        fsLastTapAt = 0L
+        fsLastTapX = 0f
+        fsLastTapY = 0f
+    }
+
+    /** 开始横向拖动调进度：亮出控制层并冻结进度刷新，由 [updateFullScreenScrub] 接管进度条与时间。 */
+    private fun beginFullScreenScrub() {
+        fsScrubbing = true
+        fsScrubTarget = -1
+        fullScreenSeeking = true
+        fsScrubStartProgress = fullScreenSeekBar?.progress ?: 0
+        if (!fullScreenChromeVisible) setFullScreenChromeVisible(true)
+        main.removeCallbacks(hideFullScreenChromeRunnable)
+    }
+
+    /** 按横向位移更新进度预览：滑过整屏宽度 = 整首歌时长。 */
+    private fun updateFullScreenScrub(dx: Float, width: Int) {
+        val seekBar = fullScreenSeekBar ?: return
+        val duration = max(0, seekBar.max)
+        if (duration <= 0) return
+        val span = max(1, width)
+        val delta = (dx / span * duration).toInt()
+        val target = (fsScrubStartProgress + delta).coerceIn(0, duration)
+        fsScrubTarget = target
+        if (seekBar.progress != target) seekBar.progress = target
+        fullScreenTime?.text = formatPlaybackTime(target) + " / " + formatPlaybackTime(duration)
+    }
+
+    /**
+     * 结束拖动：commit=true 时真正跳转播放位置（与进度条 onStopTrackingTouch 等价），
+     * commit=false（手势被取消）时把进度显示还原到播放器真实位置。
+     */
+    private fun finishFullScreenScrub(commit: Boolean) {
+        val target = fsScrubTarget
+        fsScrubbing = false
+        fsScrubTarget = -1
+        if (commit && target >= 0) {
+            runCatching {
+                player?.seekTo(target)
+                prepareExternalVocal(currentSong, target)
+            }
+            updateLyricView()
+            persistRuntimeState()
+            fullScreenSeeking = false
+            val duration = max(0, fullScreenSeekBar?.max ?: 0)
+            fullScreenSeekBar?.progress = target
+            fullScreenTime?.text = formatPlaybackTime(target) + " / " + formatPlaybackTime(duration)
+        } else {
+            fullScreenSeeking = false
+            updateFullScreenProgress()
+        }
+    }
+
+    /** 画面点按：单击显隐控制层，300ms 内的第二次点按视为双击 → 播放/暂停。 */
+    private fun onFullScreenTap(x: Float, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        if (TouchSupport.isDoubleTap(this, fsLastTapAt, fsLastTapX, fsLastTapY, now, x, y)) {
+            fsLastTapAt = 0L
+            togglePlay()
+            // 双击后保持控制层可见并重新计时，方便接着操作。
+            setFullScreenChromeVisible(true)
+            return
+        }
+        fsLastTapAt = now
+        fsLastTapX = x
+        fsLastTapY = y
+        setFullScreenChromeVisible(!fullScreenChromeVisible)
+    }
+
+    /** 重新开始全屏控制层的自动收起倒计时（仅当控制层可见且仍处于全屏时生效）。 */
+    private fun rescheduleFullScreenChromeHide() {
+        main.removeCallbacks(hideFullScreenChromeRunnable)
+        if (isFullScreen && fullScreenChromeVisible) {
             main.postDelayed(hideFullScreenChromeRunnable, 5000L)
         }
     }
@@ -2690,8 +3008,11 @@ class MainActivity : AppCompatActivity() {
             val duration = max(0, player!!.duration)
             val position = max(0, player!!.currentPosition)
             if (duration > 0) fullScreenSeekBar!!.max = duration
-            if (!fullScreenSeeking) fullScreenSeekBar!!.progress = min(position, max(1, duration))
-            fullScreenTime?.text = formatPlaybackTime(position) + " / " + formatPlaybackTime(duration)
+            // 拖动进度条 / 横向滑动预览期间不要覆盖用户正在选的进度与时间显示。
+            if (!fullScreenSeeking) {
+                fullScreenSeekBar!!.progress = min(position, max(1, duration))
+                fullScreenTime?.text = formatPlaybackTime(position) + " / " + formatPlaybackTime(duration)
+            }
         }
     }
 
@@ -5327,6 +5648,7 @@ class MainActivity : AppCompatActivity() {
             playWhenPrepared = true
             hidePlaybackNoticeNow()
             releaseVocalPlayer()
+            audioFallbackMode = false
             currentSong = song
             loadLyrics(song)
             persistRuntimeState()
@@ -5350,7 +5672,28 @@ class MainActivity : AppCompatActivity() {
                 }
                 toast("加载中: " + song.title + "...")
                 showDownloadProgressFor(song)
-                startDownloadAndPlay(song)
+                if (CommunityMediaSources.audioFirstEnabled()) {
+                    val expectedGeneration = playbackGeneration
+                    io.execute {
+                        val hit = runCatching {
+                            CommunityMediaSources.searchAudio(song.title, song.singer)
+                        }.getOrNull()
+                        main.post {
+                            if (isFinishing || isDestroyed ||
+                                expectedGeneration != playbackGeneration ||
+                                currentSong?.equals(song) != true
+                            ) return@post
+                            if (hit != null) {
+                                playOnlineAudio(song, hit)
+                            } else {
+                                DiagLog.add("AUDIO", "未命中本机/自定义音频，回退 MV 下载 标题=${song.title}")
+                                startDownloadAndPlay(song)
+                            }
+                        }
+                    }
+                } else {
+                    startDownloadAndPlay(song)
+                }
             }
         } catch (e: Exception) {
             toast("播放失败：" + e.message)
@@ -5360,6 +5703,7 @@ class MainActivity : AppCompatActivity() {
     private fun playLocalFile(song: Song, startPositionMs: Int = 0) {
         try {
             playbackPreparing = true
+            audioFallbackMode = false
             val localPath = song.path
             if (localPath.isNullOrEmpty()) {
                 playbackPreparing = false
@@ -5536,6 +5880,435 @@ class MainActivity : AppCompatActivity() {
         if (downloadProgressContainer != null) downloadProgressContainer!!.setVisibility(View.GONE)
     }
 
+    /** 源池变更后立即生效：原生兜底重置源顺序，JS 桥清会话（下次取址按新源池重建）。 */
+    private fun applySourceChange() {
+        SongUrlResolver.refreshHosts()
+        SongApiClient.clearTokenCache()
+    }
+
+    /**
+     * 歌曲源管理：查看当前源池、逐源检测、添加/删除自定义源、恢复默认。
+     * 保存到 [SongSourceConfig]（SharedPreferences），原生兜底与 JS 桥都读它。
+     */
+    private fun showSourceManagerDialog() {
+        if (isFinishing || isDestroyed) return
+        val musicno = currentSong?.let { extractTid(it) }?.takeIf { it.isNotBlank() } ?: "7678785"
+        // 不用 AlertDialog 自带的标题栏/按钮栏：它们会占掉固定高度，源池为空时内容区被挤成 0 高
+        // （打开就是空白）。改为自绘：标题 + 可滚动列表 + 固定底部按钮栏，按钮永远可见。
+        val titleView = TextView(this).apply {
+            text = "歌曲源"
+            textSize = 17f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(14), dp(16), dp(2))
+        }
+        val header = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.rgb(185, 185, 205))
+            setPadding(dp(16), dp(4), dp(16), dp(8))
+            setLineSpacing(0f, 1.1f)
+        }
+        var dialogRef: AlertDialog? = null
+        var refreshFn: (() -> Unit)? = null
+
+        fun renderPrefetchRow(view: TextView) {
+            view.text = "窗口期预下载（已点队列下 2 首）：" +
+                (if (SongSourceConfig.prefetchEnabled()) "开 · 点击关闭" else "关 · 点击开启")
+        }
+        val prefetchRow = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.rgb(215, 220, 255))
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+            setBackgroundResource(R.drawable.bg_btn_glass)
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            TvFocusStyler.installAction(this)
+            setOnClickListener {
+                val next = !SongSourceConfig.prefetchEnabled()
+                SongSourceConfig.setPrefetchEnabled(next)
+                renderPrefetchRow(this)
+                DiagLog.add("SRC", "窗口期预下载=" + (if (next) "开" else "关"))
+                toast(if (next) "已开启窗口期预下载（已点队列接下来 2 首）" else "已关闭窗口期预下载")
+            }
+        }
+        fun renderAudioRow(view: TextView) {
+            val mode = if (CommunityMediaSources.audioFirstEnabled()) "音频优先" else "视频优先"
+            val ep = CommunityMediaSources.customAudioEndpoint()
+            view.text = "音频+歌词：$mode · 本机音乐 ${CommunityMediaSources.localAudioCount()} 首" +
+                (if (ep == null) "" else " · 在线源已配置") + " · 点击设置"
+        }
+        val audioRow = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.rgb(215, 220, 255))
+            setPadding(dp(16), dp(6), dp(16), dp(6))
+            setBackgroundResource(R.drawable.bg_btn_glass)
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            TvFocusStyler.installAction(this)
+            setOnClickListener { showAudioSettingsDialog { refreshFn?.invoke() } }
+        }
+        val listBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4), 0, dp(4), dp(8))
+        }
+        val inner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(header, LinearLayout.LayoutParams(-1, -2))
+            addView(prefetchRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4); bottomMargin = dp(6) })
+            addView(audioRow, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) })
+            addView(listBox, LinearLayout.LayoutParams(-1, -2))
+        }
+        val scroll = ScrollView(this).apply {
+            addView(inner)
+            isVerticalScrollBarEnabled = true
+        }
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(10))
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = ContextCompat.getDrawable(this@MainActivity, R.drawable.bg_dialog_panel)
+            addView(titleView, LinearLayout.LayoutParams(-1, -2))
+            // weight=1：列表区吃掉窗口剩余高度，内容超出时 ScrollView 必然可滚动，
+            // 不再靠"按内容量高"去猜窗口高度（会被弹窗装饰边距挤掉底部、导致裁切且滚不动）。
+            addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(actions, LinearLayout.LayoutParams(-1, -2))
+        }
+
+        fun smallButton(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(7), dp(8), dp(7))
+            setBackgroundResource(R.drawable.bg_btn_glass)
+            isClickable = true
+            setOnClickListener { onClick() }
+            TvFocusStyler.installAction(this)
+        }
+
+        /**
+         * 弹窗固定为屏幕 82% 高、最宽 640dp：标题与底部按钮栏固定，
+         * 中间列表区用 weight 填满剩余空间，源多了/检测结果变长时在列表区内部滚动。
+         */
+        fun resizeDialog() {
+            val metrics = resources.displayMetrics
+            val width = min(dp(640), (metrics.widthPixels * 0.9f).toInt())
+            val height = (metrics.heightPixels * 0.82f).toInt()
+            dialogRef?.window?.apply {
+                setGravity(Gravity.CENTER)
+                setLayout(width, height)
+            }
+        }
+
+        fun refresh() {
+            listBox.removeAllViews()
+            renderPrefetchRow(prefetchRow)
+            renderAudioRow(audioRow)
+            val hosts = SongSourceConfig.hosts()
+            header.text = if (hosts.isEmpty()) {
+                (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +
+                    "（0 个）\n源池为空：点下方「添加源」手动输入，或点「恢复默认」。"
+            } else {
+                (if (SongSourceConfig.isCustomized()) "当前为自定义源池" else "当前为内置默认源池") +
+                    "（${hosts.size} 个），检测歌曲编号 $musicno；真歌地址须为 <编号>.ts，公告/demo 地址会被自动拒绝并换源。"
+            }
+            hosts.forEachIndexed { index, host ->
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(6), dp(10), dp(2))
+                }
+                val name = TextView(this).apply {
+                    text = "${index + 1}. $host"
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    setLineSpacing(0f, 1.05f)
+                    // 不设 setTextIsSelectable：可选文本会吞掉竖向拖动手势，导致弹窗滑不动。
+                }
+                row.addView(name, LinearLayout.LayoutParams(0, -2, 1f))
+                row.addView(smallButton("检测") {
+                    name.text = "${index + 1}. $host  …检测中"
+                    io.execute {
+                        val r = runCatching { SongUrlResolver.probeHost(host, musicno) }
+                            .getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
+                        DiagLog.add("PROBE", "$host -> $r")
+                        main.post {
+                            if (dialogRef?.isShowing == true) {
+                                name.text = "${index + 1}. $host\n    $r"
+                                resizeDialog()
+                            }
+                        }
+                    }
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+                row.addView(smallButton("删除") {
+                    // 用最新列表计算，避免连点删除时拿到旧快照把已删源又写回去。
+                    val remaining = SongSourceConfig.hosts().filterNot { it == host }
+                    SongSourceConfig.save(remaining)
+                    applySourceChange()
+                    DiagLog.add("SRC", "删除源 $host，剩余 ${remaining.size} 个")
+                    if (remaining.isEmpty()) toast("源池已清空，可点「添加源」或「恢复默认」")
+                    refresh()
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) })
+                listBox.addView(row, LinearLayout.LayoutParams(-1, -2))
+            }
+            resizeDialog()
+        }
+
+        // 底部固定按钮栏（不随列表滚动）
+        actions.addView(smallButton("添加源") { promptAddSource { refresh() } }, LinearLayout.LayoutParams(0, -2, 1f))
+        actions.addView(smallButton("全部检测") {
+            val hosts = SongSourceConfig.hosts()
+            if (hosts.isEmpty()) {
+                toast("源池为空，请先添加源或恢复默认")
+            } else {
+                header.text = "正在依次检测 ${hosts.size} 个源（编号 $musicno）…"
+                resizeDialog()
+                io.execute {
+                    val report = runCatching { SongUrlResolver.probe(musicno) }
+                        .getOrElse { "异常 ${it.javaClass.simpleName}: ${it.message}" }
+                    DiagLog.add("PROBE", "源池检测 编号=$musicno | $report")
+                    main.post {
+                        if (dialogRef?.isShowing == true) {
+                            header.text = "检测结果（编号 $musicno）：\n$report"
+                            resizeDialog()
+                        }
+                    }
+                }
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+        actions.addView(smallButton("恢复默认") {
+            SongSourceConfig.reset()
+            applySourceChange()
+            DiagLog.add("SRC", "恢复默认源池 ${SongSourceConfig.hosts().size} 个")
+            refresh()
+            toast("已恢复内置默认源池")
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+        actions.addView(smallButton("关闭") { dialogRef?.dismiss() }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+
+        val dialog = AlertDialog.Builder(this).setView(root).create()
+        dialogRef = dialog
+        refresh()
+        dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) {
+            dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+            resizeDialog()
+        }
+    }
+
+    /** 音频 + 歌词兜底总设置：本机音乐库优先、自定义在线音频源、公开 CC 源开关。 */
+    private fun showAudioSettingsDialog(onDone: () -> Unit) {
+        val ep = CommunityMediaSources.customAudioEndpoint()
+        val items = arrayOf(
+            "音频优先（有匹配音频就跳过视频下载）：" +
+                (if (CommunityMediaSources.audioFirstEnabled()) "开" else "关"),
+            "自定义在线音频源：" + (ep ?: "未设置"),
+            "公开社区音频搜索(Openverse/IA)：" +
+                (if (CommunityMediaSources.publicAudioSearchEnabled()) "开" else "关"),
+            "本机音乐库：${CommunityMediaSources.localAudioCount()} 首可用",
+            "立即用音频 + 歌词播放当前歌曲",
+            "怎么让音频兜底生效？",
+        )
+        AlertDialog.Builder(this)
+            .setTitle("音频 + 歌词兜底")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        val next = !CommunityMediaSources.audioFirstEnabled()
+                        CommunityMediaSources.setAudioFirstEnabled(next)
+                        DiagLog.add("AUDIO", "音频优先=$next")
+                        toast(if (next) "已开启音频优先：命中本机/自定义音频时不再下载视频" else "已切回视频优先")
+                        onDone()
+                    }
+                    1 -> promptAudioSource(onDone)
+                    2 -> {
+                        val next = !CommunityMediaSources.publicAudioSearchEnabled()
+                        CommunityMediaSources.setPublicAudioSearchEnabled(next)
+                        DiagLog.add("AUDIO", "公开社区音频搜索=$next")
+                        toast(if (next) "已开启公开源搜索（不稳定，可能白等数秒）" else "已关闭公开源搜索")
+                        onDone()
+                    }
+                    3 -> toast("把 mp3/m4a/flac 等文件放进平板音乐目录，系统媒体库扫描后即可按歌名/歌手自动匹配")
+                    4 -> {
+                        val target = currentSong
+                        if (target == null) {
+                            toast("请先点一首歌")
+                        } else {
+                            io.execute {
+                                val hit = runCatching {
+                                    CommunityMediaSources.searchAudio(target.title, target.singer)
+                                }.getOrNull()
+                                main.post {
+                                    if (hit == null) toast("未找到匹配音频：可放本地音乐或设置在线音频源")
+                                    else playOnlineAudio(target, hit)
+                                }
+                            }
+                        }
+                    }
+                    5 -> AlertDialog.Builder(this)
+                        .setTitle("音频兜底说明")
+                        .setMessage(
+                            "歌词：内置 LRCLIB 开源社区同步歌词库（已实测中文歌可用），自动匹配。\n\n" +
+                                "音频：开源社区没有中文 KTV 金曲的合法音频库，因此默认从两个真实可用的来源取：\n" +
+                                "1) 平板本机音乐库（把有权限的 mp3/m4a/flac 放进 Music 目录，按歌名/歌手匹配）；\n" +
+                                "2) 自建或自己有权限的在线音频接口（Navidrome/家庭音乐库等）。\n\n" +
+                                "命中音频后直接播放音频 + 同步歌词，不再下载视频；未命中才回退 MV 视频下载。",
+                        )
+                        .setPositiveButton("知道了", null)
+                        .create().showForTv()
+                }
+            }
+            .setNegativeButton("关闭", null)
+            .create()
+            .showForTv()
+    }
+
+    /** 配置自有在线音频接口（留空则只用本机音乐库 + LRCLIB 歌词）。 */
+    private fun promptAudioSource(onDone: () -> Unit) {
+        val input = EditText(this).apply {
+            hint = "留空=仅本机音乐库，或 http://host/audio"
+            setText(CommunityMediaSources.customAudioEndpoint())
+            setSingleLine(true)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.rgb(150, 150, 170))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("在线音频源")
+            .setMessage(
+                "接口约定：GET <地址>?title=歌名&artist=歌手\n" +
+                    "返回 {\"audioUrl\":\"https://...\",\"lrc\":\"[00:12.3]...\"}\n" +
+                    "留空保存即只使用本机音乐库。歌词默认从 LRCLIB 公开库自动匹配。",
+            )
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val raw = input.text?.toString()?.trim().orEmpty()
+                if (raw.isNotEmpty() && !raw.startsWith("http://", true) && !raw.startsWith("https://", true)) {
+                    toast("地址须以 http:// 或 https:// 开头")
+                    return@setPositiveButton
+                }
+                CommunityMediaSources.setCustomAudioEndpoint(raw.ifEmpty { null })
+                DiagLog.add("AUDIO", "在线音频源=" + (raw.ifEmpty { "未设置" }))
+                toast(if (raw.isEmpty()) "已清除，仅用本机音乐库" else "已设置在线音频源")
+                onDone()
+            }
+            .create()
+            .showForTv()
+    }
+
+    /** 手动输入一个源地址并添加到源池最前面。 */
+    private fun promptAddSource(onDone: () -> Unit) {
+        val input = EditText(this).apply {
+            hint = "如 e.ac19.cn 或 http://host:6677"
+            setSingleLine(true)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.rgb(150, 150, 170))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("添加歌曲源")
+            .setView(input)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("添加") { _, _ ->
+                val raw = input.text?.toString()
+                val normalized = SongSourceConfig.normalize(raw)
+                if (normalized == null) {
+                    toast("地址格式不对：${raw.orEmpty()}")
+                    return@setPositiveButton
+                }
+                val hosts = SongSourceConfig.hosts()
+                if (hosts.contains(normalized)) {
+                    toast("已存在：$normalized")
+                    return@setPositiveButton
+                }
+                SongSourceConfig.save(listOf(normalized) + hosts)
+                applySourceChange()
+                DiagLog.add("SRC", "手动添加源 $normalized")
+                toast("已添加：$normalized")
+                onDone()
+            }
+            .create()
+            .showForTv()
+    }
+
+    /**
+     * 下载失败诊断弹窗：把最近的点歌取址 / 下载日志直接显示出来（可滚动、可选中），
+     * 方便用户截图反馈；「重新自检」会再对每个歌曲源跑一遍 i.php → do.php。
+     */
+    private fun showDownloadDiagDialog(song: Song?, error: String?) {
+        if (isFinishing || isDestroyed) return
+        val musicno = (song ?: currentSong)?.let { extractTid(it) }.orEmpty()
+        val textView = TextView(this).apply {
+            setTextIsSelectable(true)
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            setLineSpacing(0f, 1.12f)
+            typeface = Typeface.MONOSPACE
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(18, 14, 34))
+            addView(textView)
+        }
+        fun render() {
+            val header = StringBuilder()
+            header.append("版本 ").append(BuildConfig.VERSION_NAME)
+                .append(" (").append(BuildConfig.VERSION_CODE).append(")")
+                .append("  Android ").append(Build.VERSION.RELEASE).append('\n')
+            if (!error.isNullOrBlank()) header.append("失败原因: ").append(error).append('\n')
+            if (musicno.isNotBlank()) header.append("歌曲编号: ").append(musicno).append('\n')
+            header.append("──── 日志(最新在下) ────\n")
+            textView.text = header.toString() + DiagLog.dump(90)
+            textView.post { scroll.fullScroll(View.FOCUS_DOWN) }
+        }
+        render()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("下载诊断")
+            .setView(scroll)
+            .setNegativeButton("关闭", null)
+            .setNeutralButton("尝试在线音频", null)
+            .setPositiveButton("重新自检", null)
+            .create()
+        dialog.showForTv(DialogInterface.BUTTON_NEGATIVE) {
+            fitDialogToScreen(dialog, scroll, textView, preferredWidthDp = 640, widthRatio = 0.88f)
+            val audioButton = dialog.getButton(DialogInterface.BUTTON_NEUTRAL)
+            audioButton?.setOnClickListener {
+                val target = song ?: currentSong
+                if (target == null) { toast("请先点一首歌"); return@setOnClickListener }
+                audioButton.isEnabled = false
+                audioButton.text = "查找中..."
+                io.execute {
+                    val hit = runCatching { CommunityMediaSources.searchAudio(target.title, target.singer) }.getOrNull()
+                    main.post {
+                        audioButton.isEnabled = true
+                        audioButton.text = "尝试在线音频"
+                        if (hit == null) toast("公开社区源暂无匹配音频（可设置自定义在线音频源）")
+                        else playOnlineAudio(target, hit)
+                    }
+                }
+            }
+            dialog.getButton(DialogInterface.BUTTON_POSITIVE)?.setOnClickListener {
+                val button = dialog.getButton(DialogInterface.BUTTON_POSITIVE)
+                if (musicno.isBlank()) return@setOnClickListener
+                button?.isEnabled = false
+                button?.text = "自检中..."
+                DiagLog.add("PROBE", "开始自检 编号=$musicno")
+                io.execute {
+                    val report = runCatching { SongUrlResolver.probe(musicno) }
+                        .getOrElse { "自检异常 ${it.javaClass.simpleName}: ${it.message}" }
+                    DiagLog.add("PROBE", "自检结果 编号=$musicno | $report")
+                    main.post {
+                        if (dialog.isShowing) {
+                            button?.isEnabled = true
+                            button?.text = "重新自检"
+                            render()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun setupPlayerListeners(song: Song?, startPositionMs: Int = 0, generation: Long = playbackGeneration) {
         player!!.setOnPreparedListener(OnPreparedListener { mp: MediaPlayer? ->
             if (generation != playbackGeneration || currentSong?.equals(song) != true) return@OnPreparedListener
@@ -5580,7 +6353,10 @@ class MainActivity : AppCompatActivity() {
                 }, 700L * retry)
             } else {
                 songRetryCount = 0
-                main.post(Runnable { this.playNext() })
+                val tryAudio = song != null && !audioFallbackMode &&
+                    CommunityMediaSources.audioFirstEnabled() &&
+                    autoTryCommunityAudio(song, "播放失败 what=$what extra=$extra")
+                if (!tryAudio) main.post(Runnable { this.playNext() })
             }
             true
         })
@@ -5748,6 +6524,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 })
                 enforceStorageReserve()
+                // 当前这首已经成功取址并下载完成 → 说明源站窗口仍有效，趁窗口还在
+                // 串行预下载「已点」队列里接下来的 1~2 首，避免轮到它们时撞 403。
+                schedulePrefetch(song)
             }
 
             override fun onDownloadFailed(song: Song, error: String) {
@@ -5768,6 +6547,14 @@ class MainActivity : AppCompatActivity() {
                     if (currentTabIndex == 6) loadDownloadedList()
                     if (currentSong?.equals(song) == true) hideDownloadProgress()
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
+                    DiagLog.add("MAIN", "下载失败 标题=${song.title} 原因=$error")
+                    lastFailedDownloadSong = song
+                    showDownloadDiagDialog(song, error)
+                    if (error.contains("403") || error.contains("公告") || error.contains("停用") ||
+                        error.contains("无法生成下载地址") || error.contains("失败")
+                    ) {
+                        autoTryCommunityAudio(song, error)
+                    }
                 })
             }
         })
@@ -6354,26 +7141,50 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadLyrics(song: Song?) {
         lyricLines.clear()
-        if (song == null || !hasUrl(song.lyricPath)) {
+        if (song == null) {
             showLyricText("暂无歌词", "")
             return
         }
         val lyricPath = song.lyricPath.orEmpty()
-        val file = File(lyricPath)
-        if (!file.exists() || !file.getName().lowercase().endsWith(".lrc")) {
-            showLyricText("歌词文件：" + file.getName(), "暂仅同步 LRC 歌词")
-            return
-        }
-        try {
-            BufferedReader(InputStreamReader(FileInputStream(file), "UTF-8")).use { reader ->
-                var line: String?
-                while ((reader.readLine().also { line = it }) != null) parseLyricLine(line)
-                Collections.sort(lyricLines, compareBy { it!!.timeMs })
-                updateLyricView()
+        if (hasUrl(lyricPath)) {
+            val file = File(lyricPath)
+            if (!file.exists() || !file.getName().lowercase().endsWith(".lrc")) {
+                showLyricText("歌词文件：" + file.getName(), "暂仅同步 LRC 歌词")
+                return
             }
-        } catch (e: Exception) {
-            showLyricText("歌词读取失败", e.message)
+            try {
+                BufferedReader(InputStreamReader(FileInputStream(file), "UTF-8")).use { reader ->
+                    var line: String?
+                    while ((reader.readLine().also { line = it }) != null) parseLyricLine(line)
+                    Collections.sort(lyricLines, compareBy { it!!.timeMs })
+                    updateLyricView()
+                    if (lyricLines.isNotEmpty()) return
+                }
+            } catch (e: Exception) {
+                showLyricText("歌词读取失败", e.message)
+            }
+        } else {
+            showLyricText("暂无歌词", "")
         }
+        // 本地没有有效 LRC → 从公开社区 LRCLIB 按歌名+歌手补同步歌词（含磁盘缓存）。
+        val id = stableId(song)
+        io.execute {
+            val lrc = runCatching { CommunityMediaSources.fetchLyrics(song.title, song.singer) }.getOrNull()
+            main.post {
+                if (lrc.isNullOrBlank() || currentSong == null || currentSong?.let { stableId(it) } != id || lyricLines.isNotEmpty()) {
+                    return@post
+                }
+                applyOnlineLyrics(lrc)
+                DiagLog.add("AUDIO", "LRCLIB 同步歌词已载入 标题=${song.title} 行数=${lyricLines.size}")
+            }
+        }
+    }
+
+    private fun applyOnlineLyrics(lrc: String) {
+        lyricLines.clear()
+        lrc.lineSequence().forEach { parseLyricLine(it) }
+        Collections.sort(lyricLines, compareBy { it!!.timeMs })
+        updateLyricView()
     }
 
     private fun parseLyricLine(line: String?) {
@@ -7055,6 +7866,17 @@ class MainActivity : AppCompatActivity() {
             setFullScreenChromeVisible(false)
         }
     }
+
+    // ── 全屏播放触摸手势状态（点按显隐控制层 / 双击播放暂停 / 横向拖动调进度）──
+    private var touchSequenceActive = false
+    private var fsTouchDownX = 0f
+    private var fsTouchDownY = 0f
+    private var fsScrubbing = false
+    private var fsScrubStartProgress = 0
+    private var fsScrubTarget = -1
+    private var fsLastTapAt = 0L
+    private var fsLastTapX = 0f
+    private var fsLastTapY = 0f
     private var playbackModeNotice: TextView? = null
     private var songIntroNotice: TextView? = null
     private var songIntroIcon: TextView? = null
@@ -7296,7 +8118,14 @@ class MainActivity : AppCompatActivity() {
         // 设置底栏按钮事件
         if (btnBottomGuess != null) btnBottomGuess!!.setOnClickListener(View.OnClickListener { v: View? -> showGuessPage() })
         if (btnBottomMobileOrder != null) btnBottomMobileOrder!!.setOnClickListener(View.OnClickListener { showMobileRemoteDialog() })
-        if (btnBottomSettings != null) btnBottomSettings!!.setOnClickListener(View.OnClickListener { v: View? -> showSettingsPage() })
+        if (btnBottomSettings != null) {
+            btnBottomSettings!!.setOnClickListener(View.OnClickListener { v: View? -> showSettingsPage() })
+            // 长按「设置」随时打开下载诊断日志（截图反馈用）
+            btnBottomSettings!!.setOnLongClickListener {
+                showDownloadDiagDialog(null, "手动打开诊断")
+                true
+            }
+        }
         if (btnBottomExit != null) btnBottomExit!!.setOnClickListener(View.OnClickListener { v: View? -> showExitDialog() })
 
         // 设置首页4个分类卡片点击事件
@@ -7387,8 +8216,21 @@ class MainActivity : AppCompatActivity() {
         movePlayerToHost(homePlayerHost)
         listOfNotNull(homePlayerHost, subPagePlayerHost).forEach(::bindPlayerHostFocus)
         // The persistent video surface sits above its placeholder; forward touch entry to full screen too.
+        // 只有「点按」才进全屏：拖动（手指移动超过系统阈值）不触发，避免触屏误触。
+        var videoTouchDownX = 0f
+        var videoTouchDownY = 0f
         persistentVideo.setOnTouchListener { _, event ->
-            if (event.action == MotionEvent.ACTION_UP) showFullScreenPlayer()
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    videoTouchDownX = event.x
+                    videoTouchDownY = event.y
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!TouchSupport.movedBeyondSlop(this, videoTouchDownX, videoTouchDownY, event.x, event.y)) {
+                        showFullScreenPlayer()
+                    }
+                }
+            }
             true
         }
 
@@ -7444,6 +8286,10 @@ class MainActivity : AppCompatActivity() {
                 }
                 return@OnItemClickListener
             }
+            // 两列目录模式（搜索/歌单/歌手歌曲/本地/收藏等）：一行两首歌，行内卡片自己处理点按
+            // （见 SongListAdapter.configureSongCard）。触屏点到行间空白时 ListView 会回调这里，
+            // 若按「行号」取 visibleSongs[position] 会点到另一首歌，因此这里只兜底单列模式。
+            if (!isSingleColumnSongList()) return@OnItemClickListener
             if (position < visibleSongs.size) {
                 val song = visibleSongs.get(position)
                 if (currentTabIndex == -1) {
@@ -7475,6 +8321,8 @@ class MainActivity : AppCompatActivity() {
         })
         songList!!.setOnItemLongClickListener(OnItemLongClickListener { parent: AdapterView<*>?, view: View?, position: Int, id: kotlin.Long ->
             if ("settings" == browseMode || "singer_list" == browseMode) return@OnItemLongClickListener false
+            // 两列目录: 长按由行内卡片自己的 OnLongClickListener 处理，这里不按行号猜歌曲。
+            if (!isSingleColumnSongList()) return@OnItemLongClickListener false
             if (position < 0 || position >= visibleSongs.size) return@OnItemLongClickListener false
             val song = visibleSongs.get(position)
             if (currentTabIndex == 4) {
@@ -7492,6 +8340,14 @@ class MainActivity : AppCompatActivity() {
             true
         })
     }
+
+    /**
+     * 当前歌曲列表是否为「单列」模式（排行 / 已点 / 下载 / 已唱）。
+     * 与 [SongListAdapter] 的列数规则保持一致：其余模式都是两列目录（一行两首歌），
+     * 点按/长按由行内卡片自己处理，ListView 的 item 回调不能按行号去猜歌曲。
+     */
+    private fun isSingleColumnSongList(): Boolean =
+        browseMode == "rank" || browseMode == "ordered" || browseMode == "downloads" || browseMode == "sang"
 
     /**
      * 首页 - 仿原版3列布局(视频+4卡片+新歌榜海报)
@@ -8123,15 +8979,8 @@ class MainActivity : AppCompatActivity() {
             view.isFocusable = true
             view.isFocusableInTouchMode = false
         }
-        view.setOnTouchListener { target, event ->
-            when (event.action) {
-                MotionEvent.ACTION_DOWN ->
-                    target.animate().scaleX(0.94f).scaleY(0.94f).alpha(0.84f).setDuration(80L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
-                    target.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(120L).start()
-            }
-            false
-        }
+        // 触屏按压反馈：按下略缩 + 降透明度，抬起回弹；不拦截事件，点击/长按照常触发。
+        TouchSupport.installPressScale(view, pressedScale = 0.94f, pressedAlpha = 0.84f)
     }
 
     private fun configureTvFocusNavigation() {
@@ -9137,6 +9986,12 @@ class MainActivity : AppCompatActivity() {
             SettingsEntry(R.drawable.ott_ic_data_setting, "数据设置", "数据库、歌曲下载、歌曲文件相关设置") { showSettingsSection(1) },
             SettingsEntry(R.drawable.ott_ic_play, "播放设置", "播放器、视频窗口相关设置") { showSettingsSection(2) },
             SettingsEntry(R.drawable.ott_ic_sound, "声音设置") { showSoundSettingsDialog() },
+            SettingsEntry(
+                R.drawable.ott_ic_wifi_setting,
+                "歌曲源",
+                "点歌取址的接口源（可切换/添加/检测，源站失效时在这里换）",
+                "管理",
+            ) { showSourceManagerDialog() },
             SettingsEntry(
                 R.drawable.ott_ic_data_upgrade,
                 "应用更新",
@@ -10616,7 +11471,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserInteraction() {
         super.onUserInteraction()
-        if (!isFullScreen) scheduleAutoFullscreen()
+        // 手指还按在屏幕上时不要启动「自动全屏」倒计时（抬手后由 dispatchTouchEvent 重新计时）。
+        if (!isFullScreen && !touchSequenceActive) scheduleAutoFullscreen()
     }
 
     private fun busy(show: Boolean, message: String?) {
@@ -10795,6 +11651,33 @@ class MainActivity : AppCompatActivity() {
         } else if (requestCode == REQUEST_MIC_PERMISSION) {
             Log.w(TAG, "麦克风权限被拒绝: 部分设备将无麦克风演唱声音输出")
         }
+    }
+
+    /**
+     * 触摸交互总入口（补充遥控器之外的触屏输入）。
+     *
+     * 手指按下期间暂停「全屏控制层自动隐藏」与「自动进全屏」两个定时器，抬手 / 取消后重新计时，
+     * 避免用户正在点按、拖动进度或操作控制层时界面自己变化（原先定时器到点会在手指下把
+     * 控制层收走 / 突然切进全屏）。具体的手势识别在各 View 上：全屏画面见
+     * [installFullScreenTouchSupport]，进度条见 [showFullScreenPlayer] 里的 SeekBar 触摸监听。
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                touchSequenceActive = true
+                main.removeCallbacks(autoFullscreenRunnable)
+                if (isFullScreen) main.removeCallbacks(hideFullScreenChromeRunnable)
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                touchSequenceActive = false
+                if (isFullScreen) {
+                    rescheduleFullScreenChromeHide()
+                } else {
+                    scheduleAutoFullscreen()
+                }
+            }
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

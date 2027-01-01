@@ -105,6 +105,8 @@ object MiliLog {
     fun error(msg: String) = enqueue("ERROR", msg)
 
     private fun enqueue(level: String, msg: String) {
+        // 同步进本地诊断缓冲：下载失败弹窗直接展示，不依赖远程日志服务是否可达。
+        DiagLog.add(level, msg)
         if (!started.get()) return
         // 公网 IP 过期时顺带后台刷新（内部有 5 分钟节流，不会频繁调用外部接口）。
         ensureServerIp()
